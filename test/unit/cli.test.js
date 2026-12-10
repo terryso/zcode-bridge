@@ -1,12 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { main, HELP } from "../../src/cli.js";
-import { RunStore } from "../../src/runs.js";
+import { RunStore, isProcessAlive } from "../../src/runs.js";
 import { API_KEY, STORE_KEY, writeStore } from "../fixtures/login-store.mjs";
 
 const FAKE_AGENT = fileURLToPath(new URL("../fixtures/fake-agent.mjs", import.meta.url));
@@ -290,7 +291,97 @@ test("wait surfaces a worker that died without a result", async (t) => {
   const orphan = store.create({ text: "no worker ever started", cwd: "/tmp" });
   store.updateStatus(orphan.runId, { state: "running", pid: 2147483646 });
   assert.equal(await main(["log", orphan.runId, "--follow"], io), 1);
-  assert.match(io.output.stdout, /worker exited without a result/);
+  assert.match(io.output.stdout, /the worker exited without writing a result/);
+});
+
+/** A record from a worker that is gone, whose pid some other process has by now. */
+async function staleRecord(t, io) {
+  const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
+  // Stands in for whatever process gets the pid after a crash or a reboot.
+  const bystander = spawn("/bin/sleep", ["60"]);
+  t.after(() => bystander.kill("SIGKILL"));
+  await new Promise((settle) => bystander.once("spawn", settle));
+  const run = store.create({ text: "left over", cwd: "/tmp" });
+  store.updateStatus(run.runId, { state: "running", pid: bystander.pid });
+  return { store, run, bystander };
+}
+
+test("status does not call another process the worker of a run", async (t) => {
+  const io = sandbox(t);
+  const { run } = await staleRecord(t, io);
+  await main(["status", run.runId], io);
+  assert.equal(json(io).alive, false);
+});
+
+test("stop leaves alone the process that got a lost worker's pid", { timeout: 20_000 }, async (t) => {
+  const io = sandbox(t);
+  const { store, run, bystander } = await staleRecord(t, io);
+  const before = Date.now();
+  assert.equal(await main(["stop", run.runId], io), 1);
+  assert.ok(Date.now() - before < 10_000, "nothing was signalled, so there was nothing to wait for");
+  assert.equal(json(io).error.kind, "bridge");
+  assert.equal(isProcessAlive(bystander.pid), true);
+  assert.equal(store.readStatus(run.runId).state, "failed", "the record no longer says the run is going");
+});
+
+test("wait ends on a record whose pid another process has, and says so", async (t) => {
+  const io = sandbox(t);
+  const { store, run } = await staleRecord(t, io);
+  assert.equal(await main(["wait", run.runId, "--timeout", "2"], io), 1);
+  assert.equal(json(io).error.kind, "worker-lost");
+  assert.match(json(io).error.message, /pid \d+ now belongs to another process/);
+  assert.equal(store.readStatus(run.runId).state, "failed");
+});
+
+test("stop still stops the worker of a run that is running", { timeout: 20_000 }, async (t) => {
+  const io = sandbox(t);
+  const v2 = join(io.root, "zcode-home", ".zcode", "v2");
+  mkdirSync(v2, { recursive: true });
+  writeFileSync(join(v2, "zcode-builtin.json"), "{}\n");
+  writeFileSync(join(v2, "provider_config.json"), "{}\n");
+  const env = {
+    ...io.env,
+    ZCODE_CLI_ENTRY: FAKE_AGENT,
+    ZCODE_DATA_BASE_DIR: join(io.root, "zcode-home"),
+    ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: join(v2, "zcode-builtin.json"),
+    ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: join(v2, "provider_config.json"),
+  };
+  assert.equal(await main(["start", "hold the turn", "--cwd", io.root, "--quiet"], { ...io, env }), 0);
+  const { runId } = json(io);
+  const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
+  // Only a worker that is running has its signal handlers in place; one that is still starting
+  // dies on the first signal (see the next test).
+  for (let wait = 0; wait < 200 && store.readStatus(runId).state !== "running"; wait += 1) {
+    await new Promise((settle) => setTimeout(settle, 50));
+  }
+  assert.equal(store.readStatus(runId).state, "running");
+  io.output.stdout = "";
+  assert.equal(await main(["stop", runId], io), 5);
+  assert.equal(json(io).state, "stopped");
+  assert.equal(store.readStatus(runId).state, "stopped");
+});
+
+test("stop says so when the worker died on the stop signal before it wrote a result", { timeout: 20_000 }, async (t) => {
+  const io = sandbox(t);
+  const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
+  // A process with the worker's command line that ends on SIGTERM without writing anything,
+  // which is what the worker does when the signal reaches it while it is still starting.
+  const worker = fileURLToPath(new URL("../../src/worker.js", import.meta.url));
+  const run = store.create({ text: "starting", cwd: "/tmp" });
+  const standIn = spawn(
+    process.execPath,
+    ["-e", "process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000)", "--", worker, run.runId],
+    { stdio: "ignore" },
+  );
+  t.after(() => standIn.kill("SIGKILL"));
+  await new Promise((settle) => standIn.once("spawn", settle));
+  store.updateStatus(run.runId, { state: "starting", pid: standIn.pid });
+  const before = Date.now();
+  assert.equal(await main(["stop", run.runId], io), 5);
+  assert.ok(Date.now() - before < 10_000);
+  assert.equal(json(io).error.kind, "stopped");
+  assert.doesNotMatch(json(io).error.message, /did not stop within/);
+  assert.match(json(io).error.message, /asked to stop.*exited without writing a result/);
 });
 
 test("run reports an agent that exits mid-turn as a failed run: a document on stdout and exit 1", { timeout: 10_000 }, async (t) => {

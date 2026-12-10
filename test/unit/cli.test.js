@@ -1,11 +1,11 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { main, HELP } from "../../src/cli.js";
 import { RunStore, isProcessAlive } from "../../src/runs.js";
 import { API_KEY, STORE_KEY, writeStore } from "../fixtures/login-store.mjs";
@@ -449,6 +449,71 @@ test("stop still stops the worker of a run that is running", { timeout: 20_000 }
   assert.equal(await main(["stop", runId], io), 5);
   assert.equal(json(io).state, "stopped");
   assert.equal(store.readStatus(runId).state, "stopped");
+});
+
+test("the commands of a second installation recognize the worker the first one started", { timeout: 20_000 }, async (t) => {
+  const io = sandbox(t);
+  const v2 = join(io.root, "zcode-home", ".zcode", "v2");
+  mkdirSync(v2, { recursive: true });
+  writeFileSync(join(v2, "zcode-builtin.json"), "{}\n");
+  writeFileSync(join(v2, "provider_config.json"), "{}\n");
+  const env = {
+    ...io.env,
+    ZCODE_CLI_ENTRY: FAKE_AGENT,
+    ZCODE_DATA_BASE_DIR: join(io.root, "zcode-home"),
+    ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: join(v2, "zcode-builtin.json"),
+    ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: join(v2, "provider_config.json"),
+  };
+  // The registry is one for the whole machine, so the commands of another checkout of the bridge
+  // (a clone next to the installed copy, a moved directory) read the runs this one started.
+  const second = join(io.root, "second-installation");
+  cpSync(fileURLToPath(new URL("../../src", import.meta.url)), join(second, "src"), { recursive: true });
+  copyFileSync(fileURLToPath(new URL("../../package.json", import.meta.url)), join(second, "package.json"));
+  const { main: mainOfTheSecond } = await import(pathToFileURL(join(second, "src", "cli.js")).href);
+
+  assert.equal(await main(["start", "hold the turn", "--cwd", io.root, "--quiet"], { ...io, env }), 0);
+  const { runId } = json(io);
+  const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
+  for (let wait = 0; wait < 200 && store.readStatus(runId).state !== "running"; wait += 1) {
+    await new Promise((settle) => setTimeout(settle, 50));
+  }
+  assert.equal(store.readStatus(runId).state, "running");
+  t.after(() => {
+    try {
+      process.kill(store.readStatus(runId).pid, "SIGKILL");
+    } catch {
+      /* already gone */
+    }
+  });
+
+  io.output.stdout = "";
+  assert.equal(await mainOfTheSecond(["wait", runId, "--timeout", "1"], io), 4, "the second installation waits for the first one's worker");
+  assert.equal(store.readResult(runId), null, "and writes nothing over the run");
+  assert.equal(store.readStatus(runId).state, "running");
+
+  io.output.stdout = "";
+  await mainOfTheSecond(["status", runId], io);
+  assert.equal(json(io).alive, true);
+
+  io.output.stdout = "";
+  assert.equal(await mainOfTheSecond(["stop", runId], io), 5);
+  assert.equal(json(io).state, "stopped");
+  assert.equal(store.readStatus(runId).state, "stopped");
+});
+
+test("a process that only names the run and the worker's file is not taken for the worker", { timeout: 20_000 }, async (t) => {
+  const io = sandbox(t);
+  const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
+  const run = store.create({ text: "left over", cwd: "/tmp" });
+  // The same words as the worker's command line, but no path that ends with the worker file.
+  const bystander = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "--", "worker.js", run.runId], { stdio: "ignore" });
+  t.after(() => bystander.kill("SIGKILL"));
+  await new Promise((settle) => bystander.once("spawn", settle));
+  store.updateStatus(run.runId, { state: "running", pid: bystander.pid });
+  const before = Date.now();
+  assert.equal(await main(["stop", run.runId], io), 1);
+  assert.ok(Date.now() - before < 10_000, "nothing was signalled, so there was nothing to wait for");
+  assert.equal(isProcessAlive(bystander.pid), true);
 });
 
 test("status, wait and stop see the process of a run that `run` started", { timeout: 20_000 }, async (t) => {

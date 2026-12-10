@@ -588,7 +588,9 @@ const HOOK_TRUST_HINT =
  * One `warnings` entry for the hooks of the workspace ZCode did not run, because nobody has
  * trusted the declaration they come from. The turn goes on without them: measured on ZCode 4.2.0,
  * the exit code was 0 and nothing else in the result said that a hook had been left out. The
- * entry names each hook with its event and its file, and how often it was left out.
+ * entry names each hook with its event and its file, and how often it was left out. The hint's
+ * commands and its advice to start a new session come from ZCode's usage doc for `zcode hooks
+ * trust`; the bridge has not run them.
  */
 export function hookWarnings(skipped = []) {
   if (skipped.length === 0) return [];

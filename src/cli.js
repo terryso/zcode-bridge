@@ -201,6 +201,11 @@ function ownerGone(status) {
     : "the process that ran it exited without writing a result";
 }
 
+/** Why a run marked finished has nothing to print. `wait` and `log --follow` end on it, in the same words. */
+function finishedWithoutResult(store, runId, status) {
+  return `Run ${runId} is marked ${status.state} but has no result: ${store.path(runId, "result.json")} is missing or not readable.`;
+}
+
 /** Prints a result the way `run` and `wait` print it, with the exit code that goes with it. */
 function deliver(ctx, result) {
   ctx.emit(publicResult(result));
@@ -382,7 +387,7 @@ async function commandWait(argv, ctx) {
       if (written) return deliver(ctx, written);
       let document;
       if (FINAL_STATES.includes(status.state)) {
-        const message = `Run ${runId} is marked ${status.state} but has no result: ${store.path(runId, "result.json")} is missing or not readable.`;
+        const message = finishedWithoutResult(store, runId, status);
         document = errorDocument(new Error(message), { kind: "bridge", runId });
         ctx.emit(document);
       } else {
@@ -449,11 +454,13 @@ async function commandLog(argv, ctx) {
     for (const event of events.slice(Math.max(printed, events.length - tail))) out(formatEvent(event));
     printed = events.length;
     if (store.readResult(runId)) return 0;
+    // The two cases that end `wait`, in the same order (see commandWait): a run marked finished,
+    // and a run whose process is gone. The result is read once more in both, because the worker
+    // may have written it after the read above.
     const status = statusOf(store, runId);
-    if (status.pid && !ownerAlive(status)) {
-      // Read once more: the worker may have written its result after the read above (see commandWait).
+    if (FINAL_STATES.includes(status.state) || (status.pid && !ownerAlive(status))) {
       if (store.readResult(runId)) return 0;
-      out(`zcode-bridge: ${ownerGone(status)}`);
+      out(`zcode-bridge: ${FINAL_STATES.includes(status.state) ? finishedWithoutResult(store, runId, status) : ownerGone(status)}`);
       return 1;
     }
     await sleep(POLL_MS);

@@ -87,6 +87,7 @@ ZCode Helper (ELECTRON_RUN_AS_NODE) zcode.cjs app-server --stdio
 - 协议是双向的。agent 会反过来请求 host。新的反向请求要在 `src/host.js` 里显式处理，或者在结果里如实列进 `hostRequestsNotServed`。
 - 文档里的每条行为陈述都要有依据：实测过，或者标明"按源码，未实测"。实测和源码不一致时以实测为准，并把差异记进 `docs/protocol.md`。
 - 结果文档（`src/result.js` 的 `RESULT_SCHEMA`）是公开契约。新增字段不必改 `schema` 的值，删改字段或改语义才换新值。改字段要同步改 `README.md` 和 `README.en.md` 的字段表，`test/unit/readme.test.js` 会核对。
+- 许可证是 Apache-2.0。新增按 ZCode 源码移植或对照写成的文件时，文件头写明出处，并在 `NOTICE` 里记一行。
 - `README.md`（中文）和 `README.en.md`（英文）结构相同、事实相同，`test/unit/readme.test.js` 会核对。容易出错的细节和开发细节写在 `docs/` 下（中文），README 的"文档"一节有索引。
 
 ## 作为 Node 库使用

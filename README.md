@@ -403,3 +403,7 @@ console.log(result.response);
 | [docs/protocol.md](docs/protocol.md) | ZCode app-server 协议笔记：时序、反向请求、事件、模式、MCP、源码位置 |
 
 `docs/` 下都是中文。
+
+## 许可证
+
+Apache-2.0，全文见 [LICENSE](LICENSE)。`src/plan-login.js` 等四个文件按 ZCode 的源码移植或对照写成，出处记在 [NOTICE](NOTICE)。本项目不是 ZCode 官方项目。

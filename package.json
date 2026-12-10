@@ -4,7 +4,7 @@
   "description": "Let external agents and scripts launch tasks in ZCode (Z.ai coding agent) over the app-server protocol.",
   "private": true,
   "type": "module",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "engines": {
     "node": ">=20"
   },

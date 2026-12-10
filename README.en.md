@@ -403,3 +403,7 @@ Write the path as it is where you cloned the repository. `runTask` returns the s
 | [docs/protocol.md](docs/protocol.md) | Notes on the ZCode app-server protocol: sequence, requests to the host, events, modes, MCP, source locations |
 
 The files under `docs/` are in Chinese.
+
+## License
+
+Apache-2.0. The full text is in [LICENSE](LICENSE). Four files, `src/plan-login.js` among them, were ported from or written against the source of ZCode. [NOTICE](NOTICE) names the sources. This is not an official ZCode project.

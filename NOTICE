@@ -1,0 +1,22 @@
+zcode-bridge
+Copyright 2026 terryso
+
+Licensed under the Apache License, Version 2.0. The license text is in LICENSE.
+
+zcode-bridge is not an official ZCode project.
+
+Parts of the source were ported from, or written against, the source of ZCode
+(https://github.com/zai-org/ZCode, Copyright 2026 Z.AI Co., Ltd, Apache License 2.0,
+commit 82a618d, the source of ZCode 4.2.0 with its built-in CLI 0.18.4):
+
+  src/plan-login.js   ported from
+                       packages/shared/src/credential-security/systemCredentialCipher.ts
+                       packages/services/src/oauth/repo/oauthCredentialRepo.ts
+                       packages/shared/src/project-access-token-client.ts
+                       packages/shared/src/project-access-token.ts
+  src/env.js          written against packages/services/src/zcode-agent/zcodeAgentProcessManager.ts
+  src/protocol.js     wire format from packages/shared/src/zcode-protocol/index.ts
+  src/settings.js     written against packages/services/src/node.ts (resolveSessionRuntimePreferences)
+
+The paths are relative to the ZCode repository. ZCode's own notices are the NOTICE.md and
+THIRD-PARTY-NOTICES.md of that repository.

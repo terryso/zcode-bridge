@@ -35,6 +35,8 @@ import { EXIT, FINAL_STATES, errorDocument, exitCodeForState } from "./result.js
 const HERE = dirname(fileURLToPath(import.meta.url));
 const VERSION = JSON.parse(readFileSync(join(HERE, "..", "package.json"), "utf8")).version;
 const WORKER = join(HERE, "worker.js");
+/** What `run` names its own process once it has a run id, so the other commands can tell it from whatever gets its pid later (see ownerAlive). */
+const RUN_TITLE = "zcode-bridge run";
 /**
  * New sessions open in guarded. It reaches as far as yolo and nothing stops: the policy approves
  * what ZCode asks for. The difference is that a command ZCode flags as dangerous is then on
@@ -164,23 +166,27 @@ function notFound(ctx, runId) {
 }
 
 /**
- * Whether `status` still has the worker `start` launched for it. A live pid is not enough: the
- * record of a worker that died in a crash or a reboot keeps its pid, and once the system hands
- * that pid to another process `stop` used to signal it (measured 2026-12-11). The worker's
- * command line carries the worker file and the run id, so that is what is matched.
+ * Whether `status` still has the process that runs the task: the worker `start` launched, or the
+ * `run` command itself. A live pid is not enough: the record of a process that died in a crash or
+ * a reboot keeps its pid, and once the system hands that pid to another process `stop` used to
+ * signal it (measured 2026-12-11). So the process is recognized by what `ps` says of it. The
+ * worker's command line carries the worker file and the run id. `run` has no run id on its
+ * command line, so it takes the name RUN_TITLE as soon as it has one (measured on macOS, with
+ * the system's Node and with the runtime bundled in ZCode: `ps` shows the new name).
  */
-function workerAlive(status) {
-  const { pid } = status;
+function ownerAlive(status) {
+  const { pid, runId } = status;
   if (!pid || !isProcessAlive(pid)) return false;
   const args = processArgs(pid);
-  return args !== null && args.includes(WORKER) && args.includes(status.runId);
+  if (args === null || !args.includes(runId)) return false;
+  return args.includes(WORKER) || args.startsWith(`${RUN_TITLE} ${runId}`);
 }
 
-/** Which case a run without a worker is in: it exited, or its pid is another process's now. */
-function workerGone(status) {
+/** Which case a run without its process is in: it exited, or its pid is another process's now. */
+function ownerGone(status) {
   return isProcessAlive(status.pid)
-    ? `the worker is gone and pid ${status.pid} now belongs to another process`
-    : "the worker exited without writing a result";
+    ? `the process that ran it is gone and pid ${status.pid} now belongs to another process`
+    : "the process that ran it exited without writing a result";
 }
 
 /** The status of a run that exists. A damaged status file is named, not read as "no pid". */
@@ -262,6 +268,7 @@ async function commandRun(argv, ctx) {
   const run = store.create(request);
   request.runId = run.runId;
   request.resumedFromPlan = resumedFromPlan(store, request);
+  process.title = `${RUN_TITLE} ${run.runId}`;
   store.updateStatus(run.runId, { state: "running", pid: process.pid });
   const reporter = reporterFor(store, run.runId, request, { quiet: parsed.quiet, stderr: ctx.stderr });
 
@@ -360,8 +367,8 @@ async function commandWait(argv, ctx) {
       ctx.emit(document);
       return document.exitCode;
     }
-    if (status.pid && !workerAlive(status)) {
-      const message = `Run ${runId} has no worker: ${workerGone(status)}. See ${store.path(runId, "worker.log")}`;
+    if (status.pid && !ownerAlive(status)) {
+      const message = `Run ${runId} has no process running it: ${ownerGone(status)}. See ${store.path(runId, "worker.log")}`;
       const document = errorDocument(new Error(message), { kind: "worker-lost", runId });
       finalizeRun(store, runId, document);
       ctx.emit(document);
@@ -394,7 +401,7 @@ async function commandStatus(argv, ctx) {
     .slice(-15);
   ctx.emit({
     ...status,
-    alive: workerAlive(status),
+    alive: ownerAlive(status),
     progress,
     result: publicResult(store.readResult(runId)),
   });
@@ -424,8 +431,8 @@ async function commandLog(argv, ctx) {
     printed = events.length;
     if (store.readResult(runId)) return 0;
     const status = statusOf(store, runId);
-    if (status.pid && !workerAlive(status)) {
-      out(`zcode-bridge: ${workerGone(status)}`);
+    if (status.pid && !ownerAlive(status)) {
+      out(`zcode-bridge: ${ownerGone(status)}`);
       return 1;
     }
     await sleep(POLL_MS);
@@ -439,7 +446,7 @@ async function commandStop(argv, ctx) {
   if (!runId) return notFound(ctx, positionals[0]);
 
   const status = statusOf(store, runId);
-  if (FINAL_STATES.includes(status.state) || !workerAlive(status)) {
+  if (FINAL_STATES.includes(status.state) || !ownerAlive(status)) {
     // Also false for a pid another process has by now: that one is never signalled.
     const result = store.readResult(runId);
     if (result) {
@@ -465,11 +472,11 @@ async function commandStop(argv, ctx) {
       ctx.emit(publicResult(result));
       return result.exitCode ?? EXIT.stopped;
     }
-    if (!workerAlive(status)) break;
+    if (!ownerAlive(status)) break;
     await sleep(POLL_MS);
   }
   let killed = false;
-  if (workerAlive(status)) {
+  if (ownerAlive(status)) {
     process.kill(status.pid, "SIGKILL");
     killed = true;
   }
@@ -502,7 +509,7 @@ async function commandShow(argv, ctx) {
     return 0;
   }
   const status = statusOf(store, runId);
-  ctx.emit({ ...status, alive: workerAlive(status), result: null });
+  ctx.emit({ ...status, alive: ownerAlive(status), result: null });
   return 0;
 }
 

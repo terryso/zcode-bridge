@@ -1,6 +1,6 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -50,6 +50,8 @@ const waitDead = (pid, maxMs = 3000) => {
   const started = Date.now();
   while (isProcessAlive(pid) && Date.now() - started < maxMs) sleepSync(5);
 };
+
+const escapeRe = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** The frame that called the function named `patched`, as `new Error().stack` lists it. */
 const callerOf = (stack, depth) => stack[stack.findIndex((line) => line.includes("patched")) + depth] ?? "";
@@ -618,7 +620,7 @@ test("the latest run is the one created last, also when two were created inside 
   }
 });
 
-test("a run id of any other shape is a usage error, and nothing outside the registry is read or written for it", async (t) => {
+test("a run id of any other shape is a run that is not found, and nothing outside the registry is read or written for it", async (t) => {
   const io = sandbox(t);
   const home = io.env.ZCODE_BRIDGE_HOME;
   const store = new RunStore({ home });
@@ -630,16 +632,18 @@ test("a run id of any other shape is a usage error, and nothing outside the regi
   writeFileSync(outsideStatus, JSON.stringify({ runId: "outside", state: "running", pid: process.pid }));
   const before = statSync(outsideStatus).mtimeMs;
   const notAnId = ["../outside", join("20261211-010000-000001", "..", "..", "outside"), "/etc", "..", "latest"];
-  for (const [command, args] of [
-    ...["status", "show", "stop", "wait", "log"].map((name) => [name, notAnId]),
-    ["wait", ["../outside", "--timeout", "1"]],
-  ]) {
-    for (const id of args) {
-      io.output.stdout = "";
-      assert.equal(await main([command, id], io), 2, `${command} ${id}`);
-      assert.equal(json(io).error.kind, "usage", `${command} ${id}`);
-      assert.match(json(io).error.message, /Not a run id/, `${command} ${id}`);
-    }
+  const commands = [
+    ...["status", "show", "stop", "wait", "log"].flatMap((name) => notAnId.map((id) => [name, id])),
+    ["wait", "../outside", "--timeout", "1"],
+    ["log", "../outside", "--follow"],
+  ];
+  for (const argv of commands) {
+    const [command, id] = argv;
+    io.output.stdout = "";
+    // The answer a run id that does not exist gets, exit code 6, with what a run id looks like.
+    assert.equal(await main(argv, io), 6, argv.join(" "));
+    assert.equal(json(io).error.kind, "run-not-found", argv.join(" "));
+    assert.match(json(io).error.message, new RegExp(`^Run not found: ${escapeRe(id)}\\. A run id looks like`), argv.join(" "));
   }
   assert.equal(existsSync(join(outside, "result.json")), false, "no result was written outside the registry");
   assert.equal(statSync(outsideStatus).mtimeMs, before, "and the record there was not changed");

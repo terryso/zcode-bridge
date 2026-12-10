@@ -38,7 +38,13 @@ test("a run directory holds request, status, events and result", (t) => {
   assert.equal(updated.state, "running");
   assert.equal(updated.cwd, "/repo", "patches merge, they do not replace");
   assert.equal(updated.pid, 4242);
-  assert.equal(store.updateStatus("nope", {}), null);
+  assert.equal(store.updateStatus("20990101-000000-abcdef", {}), null, "a run that does not exist is no error");
+
+  // An id of another shape is refused before it becomes a path: with "../" in it, the record
+  // that was reached lay outside the registry.
+  assert.throws(() => store.readStatus("../outside"), /Not a run id/);
+  assert.throws(() => store.path("../outside", "result.json"), /Not a run id/);
+  assert.equal(store.exists("../outside"), false);
 
   // Callers find every artifact through `files`; the raw protocol dump only exists with --record-wire.
   assert.deepEqual(Object.keys(run.files), ["dir", "request", "status", "events", "result", "log"]);

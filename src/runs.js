@@ -49,6 +49,15 @@ export function createRunId(now = new Date()) {
   return `${stamp}-${randomBytes(3).toString("hex")}`;
 }
 
+/**
+ * Whether `runId` has the shape of the ids the registry hands out. A run id given on a command
+ * line is checked against it before it is turned into a path: with "../" in it, `status ../x`
+ * read a record outside the registry, and `wait` and `stop` wrote one there (measured 2026-12-11).
+ */
+export function isRunId(runId) {
+  return typeof runId === "string" && /^\d{8}-\d{6}-[0-9a-f]{6}$/.test(runId);
+}
+
 function readJson(file) {
   try {
     return JSON.parse(readFileSync(file, "utf8"));
@@ -101,15 +110,25 @@ export class RunStore {
   }
 
   dir(runId) {
+    // Every record path is built from this, so an id of another shape never becomes a path. It is
+    // an error here rather than a silent "no such run": that silence is what let `status ../x`
+    // read, and `wait` and `stop` write, outside the registry (measured 2026-12-11).
+    if (!isRunId(runId)) {
+      throw new BridgeError(`Not a run id: ${JSON.stringify(runId)}. A run id looks like 20261208-231500-a1b2c3; zcode-bridge list shows them.`, {
+        kind: "usage",
+      });
+    }
     return join(this.runsDir, runId);
   }
 
   path(runId, file) {
-    return join(this.runsDir, runId, file);
+    // Through dir(), for its check of the id.
+    return join(this.dir(runId), file);
   }
 
   exists(runId) {
-    return statSync(this.path(runId, RUN_FILES.status), { throwIfNoEntry: false })?.isFile() ?? false;
+    // An id of another shape is no run, and is not turned into a path (see dir).
+    return isRunId(runId) && (statSync(this.path(runId, RUN_FILES.status), { throwIfNoEntry: false })?.isFile() ?? false);
   }
 
   create(request) {
@@ -212,8 +231,9 @@ export class RunStore {
     } catch {
       return [];
     }
+    // Not everything in the directory is a run: macOS leaves a .DS_Store wherever a Finder window was opened.
     return names
-      .filter((name) => this.exists(name))
+      .filter((name) => isRunId(name) && this.exists(name))
       .map((runId) => {
         const status = this.readStatus(runId) ?? {};
         const request = this.readRequest(runId) ?? {};

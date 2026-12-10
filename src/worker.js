@@ -5,7 +5,7 @@
 import { appendFileSync, writeSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { executeTask, resumedFromPlan } from "./bridge.js";
-import { RunStore, bridgeHome } from "./runs.js";
+import { RunStore, bridgeHome, isRunId } from "./runs.js";
 import { createReporter } from "./reporter.js";
 import { errorDocument } from "./result.js";
 
@@ -57,7 +57,7 @@ export async function runWorker(runId, { env = process.env } = {}) {
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const runId = process.argv[2];
-  if (!runId) {
+  if (!isRunId(runId)) {
     process.stderr.write("usage: zcode-bridge _worker <runId>\n");
     process.exit(2);
   }

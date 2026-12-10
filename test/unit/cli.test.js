@@ -569,7 +569,7 @@ test("a run whose status file cannot be read gets an error that names the file",
   const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
   const run = store.create({ text: "damaged", cwd: "/tmp" });
   writeFileSync(store.path(run.runId, "status.json"), "null\n");
-  for (const command of [["status", run.runId], ["show", run.runId], ["stop", run.runId], ["log", run.runId, "--follow"]]) {
+  for (const command of [["status", run.runId], ["show", run.runId], ["stop", run.runId], ["wait", run.runId], ["log", run.runId, "--follow"]]) {
     io.output.stdout = "";
     assert.equal(await main(command, io), 1, command.join(" "));
     assert.equal(json(io).error.kind, "bridge", command.join(" "));

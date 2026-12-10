@@ -89,13 +89,14 @@ zcode-bridge stop  <runId>                        # 中止任务
 zcode-bridge run "给刚才的改动补一个单元测试" --cwd ~/code/my-repo --session <sessionId>
 ```
 
-给 agent 的六条规则：
+给 agent 的七条规则：
 
 - 进程退出码为 0 且 `ok: true` 才算任务成功。`toolCalls` 和 `fileChanges` 记录 agent 实际做了什么，不要只凭 `response` 的措辞下结论。
 - 可能超过 shell 超时时间的任务用 `start` + `wait`，不要让 `run` 阻塞你的 shell。
 - 一个会话只处理一条任务线。需要追问就用 `--session`，换了话题就新建会话。
 - 默认模式是 `guarded`，agent 不会停下来等授权。它请求确认的危险命令（`rm -rf`、强推等）由桥接自动批准，并记在 `warnings` 和 `permissions[]` 里，汇报时要告诉用户。只想要方案就用 `--mode plan`。续接 plan 会话时要再带一次 `--mode plan`，否则那一轮会改文件。
 - 任务没做成时先看 `warnings`。哪些操作被拒绝、哪些危险命令被自动批准，都写在这里。工具用不了最常见的原因有两个：工作区声明的 MCP server 还没有被授信（`warnings` 里写明怎么处理），或者 MCP 工具还没连上（在提示词里让 agent 先等一下）。某份凭据的额度用完时，桥接会自动换到下一份，任务照常完成，这里会有一条说明。用了哪几份额度看 `credentialSources`。
+- ZCode 中途问过的问题记在 `questions[]` 里，问完它会按自己的判断继续。你知道答案，就带 `--session` 再跑一轮，把答案写进提示词。
 - 可以用 `Agent` 工具派子代理。子代理在后台运行，`run` 要等它们回报、agent 给出最后的回答之后才返回，`response` 就是那个回答。等待没有上限，所以会派子代理的任务（例如 pstack 的剧本）一律用 `start` + `wait`，并带 `--timeout 14400`，也就是 4 小时。一次 arena 实测用了 2 小时 14 分。退出码是 4 时也要读 `response`，因为主 agent 可能已经做完，只是一个没停掉的后台任务让运行迟迟不结束。
 
 ### 命令

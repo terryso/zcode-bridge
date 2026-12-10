@@ -46,6 +46,7 @@ Write the task the way you would for a capable engineer who cannot ask questions
 - Then the JSON: `ok`, `state`, `response` (the agent's final reply), `toolCalls`, `fileChanges`, `sessionId`, `effectiveMode`, `turnCount`, `usage`, `subagentUsage`, `credentialSources`.
 - **Exit code 0 does not mean the job got done.** The turn can succeed while the agent reports it could not do something. Check `warnings`, and check `toolCalls` / `fileChanges` against what the task asked for instead of trusting the wording of `response`. A `warnings` entry that says a tool call was **refused** names a step that did not run.
 - `show <runId>` prints the full transcript with every tool input and output.
+- **ZCode's own questions are in `questions[]`.** Nobody answers them while the run is open: the bridge answers each one at once with "the user did not answer, use your best judgment", and the agent goes on with assumptions. Measured once: a one-line task in `--mode plan` ("add login to this project") drew three questions (which kind of login, how accounts are created, how long the sign-in lasts), and the plan named what it had assumed. When you know the answers, you often do, from the conversation you are handling, run once more with `--session <sessionId>` and give them.
 
 ## Things that will surprise you
 

@@ -89,13 +89,14 @@ To continue the same session, which keeps its context and suits a follow-up chan
 zcode-bridge run "Add a unit test for the change you just made" --cwd ~/code/my-repo --session <sessionId>
 ```
 
-Six rules for an agent:
+Seven rules for an agent:
 
 - The task succeeded only when the process exits with code 0 and `ok` is `true`. `toolCalls` and `fileChanges` record what the agent did. Do not judge by the wording of `response`.
 - Use `start` and `wait` for a task that can exceed your shell's timeout. Do not let `run` block your shell.
 - Keep one line of work in one session. Use `--session` to ask a follow-up question, and start a new session for a new topic.
 - The default mode is `guarded`, and the agent does not stop to ask for permission. When it asks to confirm a dangerous command (`rm -rf`, a force push, and the like), the bridge approves the command automatically and records it in `warnings` and `permissions[]`. Pass that record on to the user. Use `--mode plan` when you want only a plan. Pass `--mode plan` again when you continue a plan session, because otherwise that turn changes files.
 - Read `warnings` first when the task did not get done. It lists the operations that were refused and the dangerous commands that were approved automatically. Two causes explain most cases of a tool that does not work. The workspace declared an MCP server that nobody trusted (`warnings` says what to do), or the MCP tools have not connected yet (tell the agent in the prompt to wait). When a credential runs out of quota, the bridge switches to the next one, the task still completes, and a note appears here. `credentialSources` lists the quotas the run used.
+- Questions ZCode asked on the way are in `questions[]`, and it went on with its own judgment after each one. When you know the answers, run once more with `--session` and put them in the prompt.
 - The agent can start subagents with the `Agent` tool. Subagents run in the background. `run` returns after they report back and the agent gives its last answer, and `response` is that answer. The wait has no upper limit, so a task that starts subagents (a pstack playbook, for example) always uses `start` and `wait` with `--timeout 14400`, which is 4 hours. One measured arena run took 2 hours 14 minutes. Read `response` when the exit code is 4 too, because the main agent may have finished, and only a background task that did not stop keeps the run open.
 
 ### Commands

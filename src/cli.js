@@ -1,0 +1,636 @@
+#!/usr/bin/env node
+// zcode-bridge command line.
+//
+// Contract for callers (scripts, agents):
+//   • stdout always holds exactly one JSON document — the result, or an error document.
+//   • stderr carries human-readable progress; it can be ignored.
+//   • the exit code sums up the outcome (see EXIT in src/result.js).
+
+import { appendFileSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { homedir } from "node:os";
+import { promisify } from "node:util";
+import { parseArgs, parseTaskArgs } from "./args.js";
+import {
+  changeMcpTrust,
+  environmentProblems,
+  executeTask,
+  fetchMcpStatus,
+  fetchSessions,
+  probeAgent,
+  resumedFromPlan,
+} from "./bridge.js";
+import { inspectEnvironment, isDirectory } from "./env.js";
+import { readDesktopSettings } from "./settings.js";
+import { createReporter, describeEvent } from "./reporter.js";
+import { BridgeError } from "./protocol.js";
+import { CODING_PLAN_PAIRS, loadAccountModels } from "./account.js";
+import { RunStore, bridgeHome, isProcessAlive, preview } from "./runs.js";
+import { EXIT, errorDocument, exitCodeForState } from "./result.js";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const VERSION = JSON.parse(readFileSync(join(HERE, "..", "package.json"), "utf8")).version;
+const WORKER = join(HERE, "worker.js");
+/**
+ * New sessions open in guarded. It reaches as far as yolo and nothing stops: the policy approves
+ * what ZCode asks for. The difference is that a command ZCode flags as dangerous is then on
+ * record in `permissions[]` and `warnings`, which is what makes an unattended run reviewable.
+ * `zcode --prompt` itself defaults to yolo; `--mode yolo` asks for that.
+ */
+const DEFAULT_MODE = "guarded";
+const POLL_MS = 500;
+const STOP_GRACE_MS = 30_000;
+const NO_TASK = "No task text. Pass it as arguments, with --file <path>, or with - to read stdin.";
+
+const execFileAsync = promisify(execFile);
+const sleep = (ms) => new Promise((settle) => setTimeout(settle, ms));
+
+export const HELP = `zcode-bridge ${VERSION} — launch tasks in ZCode from scripts and agents
+
+Usage:
+  zcode-bridge run [text] [options]        Run a task, wait, print the result as JSON
+  zcode-bridge start [text] [options]      Start a task in the background; prints {"runId": ...}
+  zcode-bridge wait [runId] [--timeout S]  Wait for a background task and print its result
+  zcode-bridge status [runId]              Progress so far (runId defaults to the latest run)
+  zcode-bridge log [runId] [--follow]      Progress as plain text
+  zcode-bridge stop [runId]                Stop a running task
+  zcode-bridge list [--limit N]            Recent runs, newest first
+  zcode-bridge show [runId]                Result and full transcript of a run
+  zcode-bridge sessions [--cwd DIR]        ZCode sessions (to find a --session id)
+  zcode-bridge mcp status [--cwd DIR]        MCP servers ZCode sees for a directory, and their trust
+  zcode-bridge mcp trust <name> [--cwd DIR]    Trust a server the workspace config declares
+  zcode-bridge mcp untrust <name> [--cwd DIR]  Withdraw that trust
+  zcode-bridge doctor [--no-probe]           Check that ZCode can be launched
+
+Task text: pass it as arguments, or with --file <path>, or "-" to read stdin.
+
+Options for run / start:
+  --cwd <dir>              Workspace for the task (default: current directory)
+  --mode <mode>            plan | build | edit | yolo | guarded          (default: guarded)
+  --session <id>           Continue an existing session instead of creating one
+  --model <sel>            providerId/modelId[$level]  (no $level: GLM-5.4 at high, others at ZCode's default)
+                           (default: your ZCode default model — GLM-5.4, so high)
+  --thought-level <level>  low | high | max — used when --model carries no $level
+  --permission-policy P    allow | deny — answer to permission prompts    (default: allow)
+  --timeout <sec>          Give up after <sec>; 0 = no limit             (default: 0)
+  --mcp-config <file>      Extra MCP servers, {"mcpServers": {...}}
+  --no-user-mcp            Do not pass your user-level ZCode MCP servers
+  --no-workspace-mcp       Do not pass MCP servers from <cwd>/.zcode/config.json
+  --no-account-models      Do not make account:<plan>/<model> ids available (default: on)
+  --trust-workspace-mcp    Trust the MCP servers the workspace declares  (default: never)
+  --reply-language <text>  Desktop "reply language" setting for this run (default: desktop setting)
+  --record-wire            Also dump protocol frames to wire.ndjson (debug; stream.chunk telemetry left out)
+  --quiet                  No progress lines on stderr
+  --compact                Single-line JSON output
+  --help, --version
+
+Exit codes: 0 success | 1 task failed | 2 usage | 3 environment | 4 timeout | 5 stopped | 6 run not found`;
+
+function readStdin(stdin) {
+  return new Promise((settle, reject) => {
+    let text = "";
+    stdin.setEncoding("utf8");
+    stdin.on("data", (chunk) => {
+      text += chunk;
+    });
+    stdin.on("end", () => settle(text));
+    stdin.on("error", reject);
+  });
+}
+
+/** The result without the bulky transcript; `show` prints the full document. */
+function publicResult(result) {
+  if (!result) return null;
+  const { transcript, ...rest } = result;
+  return rest;
+}
+
+function clock(iso) {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? "--:--:--" : date.toTimeString().slice(0, 8);
+}
+
+function formatEvent(event) {
+  if (event.type === "text") return event.text;
+  const line = describeEvent(event.type, event);
+  return line ? `[${clock(event.t)}] ${line}` : null;
+}
+
+function parseLimit(value) {
+  const limit = Number(value ?? 50);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
+    throw new BridgeError(`--limit expects an integer between 1 and 1000, got "${value}"`, { kind: "usage" });
+  }
+  return limit;
+}
+
+function parseSeconds(value, option) {
+  if (value === undefined) return 0;
+  const seconds = Number(value);
+  if (!Number.isFinite(seconds) || seconds < 0) {
+    throw new BridgeError(`${option} expects seconds (0 = no limit), got "${value}"`, { kind: "usage" });
+  }
+  return Math.round(seconds * 1000);
+}
+
+function storeFor(env) {
+  const store = new RunStore({ home: bridgeHome(env) });
+  store.cleanup({ retentionDays: Number(env.ZCODE_BRIDGE_RETENTION_DAYS ?? 14) });
+  return store;
+}
+
+function resolveRun(store, runId) {
+  const id = runId ?? store.latest();
+  if (!id || !store.exists(id)) return null;
+  return id;
+}
+
+function notFound(ctx, runId) {
+  const document = errorDocument(
+    new Error(`Run not found${runId ? `: ${runId}` : " (there are no runs yet)"}`),
+    { kind: "run-not-found" },
+  );
+  ctx.emit(document);
+  return document.exitCode;
+}
+
+async function resolveTaskText(parsed, stdin) {
+  if (parsed.file === "-") return readStdin(stdin);
+  if (parsed.file) return readFileSync(parsed.file, "utf8");
+  return parsed.text === "-" ? readStdin(stdin) : parsed.text;
+}
+
+/** Normalizes CLI input into the request stored in request.json and passed to executeTask. */
+function buildRequest(parsed, text) {
+  const continued = Boolean(parsed.sessionId);
+  return {
+    text,
+    cwd: parsed.cwd ? resolve(parsed.cwd) : process.cwd(),
+    // A new session defaults to guarded (see DEFAULT_MODE). A continued session keeps its own
+    // mode unless --mode was given explicitly, because changing it would also rewrite the
+    // project's default mode (session/setMode persists it).
+    mode: continued ? (parsed.modeExplicit ? parsed.mode : undefined) : (parsed.mode ?? DEFAULT_MODE),
+    sessionId: parsed.sessionId,
+    model: parsed.model,
+    thoughtLevel: parsed.thoughtLevel,
+    permissionPolicy: parsed.permissionPolicy,
+    timeoutMs: parsed.timeoutMs,
+    mcpConfig: parsed.mcpConfig,
+    includeUserMcp: parsed.includeUserMcp,
+    includeWorkspaceMcp: parsed.includeWorkspaceMcp,
+    accountModels: parsed.accountModels,
+    trustWorkspaceMcp: parsed.trustWorkspaceMcp,
+    replyLanguage: parsed.replyLanguage,
+    recordWire: Boolean(parsed.recordWire),
+  };
+}
+
+function finalizeRun(store, runId, result) {
+  result.files = store.files(runId);
+  store.writeResult(runId, result);
+  store.updateStatus(runId, {
+    state: result.state,
+    sessionId: result.sessionId ?? store.readStatus(runId)?.sessionId ?? null,
+    finishedAt: new Date().toISOString(),
+    error: result.error?.message ?? null,
+  });
+}
+
+function reporterFor(store, runId, request, { quiet, stderr }) {
+  return createReporter({
+    appendEvents: (events) => store.appendEvents(runId, events),
+    log: (line) => store.appendLog(runId, line),
+    progress: quiet ? undefined : (line) => stderr.write(`${clock(new Date().toISOString())} ${line}\n`),
+    appendWire: request.recordWire
+      ? (line) => appendFileSync(store.path(runId, "wire.ndjson"), line)
+      : undefined,
+  });
+}
+
+async function commandRun(argv, ctx) {
+  const parsed = parseTaskArgs(argv, "run");
+  const text = await resolveTaskText(parsed, ctx.stdin);
+  if (!String(text ?? "").trim()) throw new BridgeError(NO_TASK, { kind: "usage" });
+  const store = storeFor(ctx.env);
+  const request = buildRequest(parsed, text);
+  const run = store.create(request);
+  request.runId = run.runId;
+  request.resumedFromPlan = resumedFromPlan(store, request);
+  store.updateStatus(run.runId, { state: "running", pid: process.pid });
+  const reporter = reporterFor(store, run.runId, request, { quiet: parsed.quiet, stderr: ctx.stderr });
+
+  // Ctrl-C / SIGTERM: stop the ZCode turn cleanly and still report what happened.
+  const controller = new AbortController();
+  const onSignal = () => controller.abort();
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
+
+  let result;
+  try {
+    result = await executeTask(request, { env: ctx.env, onEvent: reporter.onEvent, signal: controller.signal });
+  } catch (error) {
+    result = errorDocument(error, { runId: run.runId });
+  } finally {
+    process.removeListener("SIGINT", onSignal);
+    process.removeListener("SIGTERM", onSignal);
+  }
+  reporter.finish(result);
+  finalizeRun(store, run.runId, result);
+  ctx.emit(publicResult(result));
+  return result.exitCode;
+}
+
+async function commandStart(argv, ctx) {
+  const parsed = parseTaskArgs(argv, "start");
+  const text = await resolveTaskText(parsed, ctx.stdin);
+  if (!String(text ?? "").trim()) throw new BridgeError(NO_TASK, { kind: "usage" });
+  const store = storeFor(ctx.env);
+  const request = buildRequest(parsed, text);
+  const run = store.create(request);
+  const logFd = openSync(store.path(run.runId, "worker.log"), "a", 0o600);
+  const child = spawn(process.execPath, [WORKER, run.runId], {
+    cwd: request.cwd,
+    detached: true, // survives the caller's shell; the run directory is the only link
+    stdio: ["ignore", logFd, logFd],
+    env: ctx.env,
+  });
+  const spawned = await new Promise((settle) => {
+    child.once("spawn", () => settle(true));
+    child.once("error", (error) => settle(error));
+  });
+  child.unref();
+  if (spawned !== true) {
+    const document = errorDocument(spawned, { kind: "environment", runId: run.runId });
+    finalizeRun(store, run.runId, document);
+    ctx.emit(document);
+    return document.exitCode;
+  }
+  // Only the pid: the worker may already have moved the state on to "running".
+  store.updateStatus(run.runId, { pid: child.pid });
+  ctx.emit({
+    runId: run.runId,
+    state: store.readStatus(run.runId)?.state ?? "starting",
+    pid: child.pid,
+    cwd: request.cwd,
+    mode: request.mode ?? null,
+    sessionId: request.sessionId ?? null,
+    promptPreview: preview(text),
+    files: store.files(run.runId),
+    next: {
+      wait: `zcode-bridge wait ${run.runId}`,
+      status: `zcode-bridge status ${run.runId}`,
+      log: `zcode-bridge log ${run.runId} --follow`,
+      stop: `zcode-bridge stop ${run.runId}`,
+    },
+  });
+  return 0;
+}
+
+async function commandWait(argv, ctx) {
+  const { options, positionals } = parseArgs(argv, { valueOptions: { "--timeout": "timeout" }, command: "wait" });
+  const timeoutMs = parseSeconds(options.timeout, "--timeout");
+  const store = storeFor(ctx.env);
+  const runId = resolveRun(store, positionals[0]);
+  if (!runId) return notFound(ctx, positionals[0]);
+  const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : 0;
+  for (;;) {
+    const result = store.readResult(runId);
+    if (result) {
+      ctx.emit(publicResult(result));
+      return result.exitCode ?? exitCodeForState(result.state);
+    }
+    const status = store.readStatus(runId);
+    if (status.pid && !isProcessAlive(status.pid)) {
+      const message = `The worker process for run ${runId} (pid ${status.pid}) exited without writing a result. See ${store.path(runId, "worker.log")}`;
+      const document = errorDocument(new Error(message), { kind: "worker-lost", runId });
+      finalizeRun(store, runId, document);
+      ctx.emit(document);
+      return document.exitCode;
+    }
+    if (deadline && Date.now() > deadline) {
+      const document = errorDocument(
+        new Error(`Run ${runId} is still ${status.state} after ${Math.round(timeoutMs / 1000)} s. It keeps running; call wait again.`),
+        { kind: "timeout", runId },
+      );
+      ctx.emit(document);
+      return document.exitCode;
+    }
+    await sleep(POLL_MS);
+  }
+}
+
+async function commandStatus(argv, ctx) {
+  const { positionals } = parseArgs(argv, { command: "status" });
+  const store = storeFor(ctx.env);
+  const runId = resolveRun(store, positionals[0]);
+  if (!runId) return notFound(ctx, positionals[0]);
+  const status = store.readStatus(runId);
+  const progress = store
+    .readEvents(runId)
+    .flatMap((event) => {
+      const line = describeEvent(event.type, event);
+      return line ? [{ t: event.t, line }] : [];
+    })
+    .slice(-15);
+  ctx.emit({
+    ...status,
+    alive: status.pid ? isProcessAlive(status.pid) : false,
+    progress,
+    result: publicResult(store.readResult(runId)),
+  });
+  return 0;
+}
+
+async function commandLog(argv, ctx) {
+  const { options, positionals } = parseArgs(argv, {
+    valueOptions: { "--tail": "tail" },
+    flagOptions: { "--follow": "follow" },
+    command: "log",
+  });
+  const store = storeFor(ctx.env);
+  const runId = resolveRun(store, positionals[0]);
+  if (!runId) return notFound(ctx, positionals[0]);
+  const out = (text) => text && ctx.stdout.write(`${text}\n`);
+  const tail = options.tail === undefined ? Infinity : parseLimit(options.tail);
+
+  if (!options.follow) {
+    for (const event of store.readEvents(runId, { tail })) out(formatEvent(event));
+    return 0;
+  }
+  let printed = 0;
+  for (;;) {
+    const events = store.readEvents(runId);
+    for (const event of events.slice(Math.max(printed, events.length - tail))) out(formatEvent(event));
+    printed = events.length;
+    if (store.readResult(runId)) return 0;
+    const status = store.readStatus(runId);
+    if (status.pid && !isProcessAlive(status.pid)) {
+      out("zcode-bridge: the worker exited without a result");
+      return 1;
+    }
+    await sleep(POLL_MS);
+  }
+}
+
+async function commandStop(argv, ctx) {
+  const { positionals } = parseArgs(argv, { command: "stop" });
+  const store = storeFor(ctx.env);
+  const runId = resolveRun(store, positionals[0]);
+  if (!runId) return notFound(ctx, positionals[0]);
+
+  const status = store.readStatus(runId);
+  const finished = ["completed", "failed", "stopped", "timeout"].includes(status.state);
+  const alive = status.pid ? isProcessAlive(status.pid) : false;
+  if (finished || !alive) {
+    const result = store.readResult(runId);
+    if (result) {
+      ctx.emit(publicResult(result));
+      return result.exitCode ?? exitCodeForState(result.state);
+    }
+    const document = errorDocument(
+      new Error(`Run ${runId} is not running (state: ${status.state}) and has no result.`),
+      { runId },
+    );
+    finalizeRun(store, runId, document);
+    ctx.emit(document);
+    return document.exitCode;
+  }
+
+  // The worker turns SIGTERM into `session/stop`, waits for the turn to end as
+  // "cancelled", writes result.json and exits.
+  process.kill(status.pid, "SIGTERM");
+  const deadline = Date.now() + STOP_GRACE_MS;
+  while (Date.now() < deadline) {
+    const result = store.readResult(runId);
+    if (result) {
+      ctx.emit(publicResult(result));
+      return result.exitCode ?? EXIT.stopped;
+    }
+    if (!isProcessAlive(status.pid)) break;
+    await sleep(POLL_MS);
+  }
+  if (isProcessAlive(status.pid)) process.kill(status.pid, "SIGKILL");
+  const message = `Run ${runId} did not stop within ${Math.round(STOP_GRACE_MS / 1000)} s and was killed.`;
+  const document = errorDocument(new Error(message), { kind: "stopped", exitCode: EXIT.stopped, runId });
+  finalizeRun(store, runId, document);
+  ctx.emit(document);
+  return document.exitCode;
+}
+
+async function commandList(argv, ctx) {
+  const { options } = parseArgs(argv, { valueOptions: { "--limit": "limit" }, command: "list" });
+  const runs = storeFor(ctx.env).list().slice(0, parseLimit(options.limit));
+  ctx.emit({ runs, total: runs.length });
+  return 0;
+}
+
+async function commandShow(argv, ctx) {
+  const { positionals } = parseArgs(argv, { command: "show" });
+  const store = storeFor(ctx.env);
+  const runId = resolveRun(store, positionals[0]);
+  if (!runId) return notFound(ctx, positionals[0]);
+  const result = store.readResult(runId);
+  if (result) {
+    ctx.emit(result); // full document, transcript included
+    return 0;
+  }
+  const status = store.readStatus(runId);
+  ctx.emit({ ...status, alive: status.pid ? isProcessAlive(status.pid) : false, result: null });
+  return 0;
+}
+
+async function commandSessions(argv, ctx) {
+  const { options } = parseArgs(argv, {
+    valueOptions: { "--cwd": "cwd", "--limit": "limit" },
+    command: "sessions",
+  });
+  const sessions = await fetchSessions({
+    cwd: options.cwd ? resolve(options.cwd) : undefined,
+    limit: parseLimit(options.limit),
+    env: ctx.env,
+  });
+  ctx.emit({ sessions, total: sessions.length });
+  return 0;
+}
+
+const MCP_ACTIONS = ["status", "trust", "untrust"];
+
+/** `mcp status | trust <name> | untrust <name>` — what ZCode would do with a directory's MCP servers. */
+async function commandMcp(argv, ctx) {
+  const { options, positionals } = parseArgs(argv, { valueOptions: { "--cwd": "cwd" }, command: "mcp" });
+  const [action = "status", name] = positionals;
+  if (!MCP_ACTIONS.includes(action)) {
+    throw new BridgeError(`Unknown MCP action "${action}". Expected: status, trust <name>, untrust <name>.`, { kind: "usage" });
+  }
+  if (action === "status" ? name : !name) {
+    throw new BridgeError(
+      action === "status" ? "`mcp status` takes no server name." : `\`mcp ${action}\` needs a server name; \`zcode-bridge mcp status\` lists them.`,
+      { kind: "usage" },
+    );
+  }
+  const cwd = resolve(options.cwd ?? process.cwd());
+  if (!isDirectory(cwd)) throw new BridgeError(`--cwd "${cwd}" is not an existing directory.`, { kind: "usage" });
+
+  if (action === "status") {
+    const all = await fetchMcpStatus({ cwd, env: ctx.env });
+    const servers = all.filter((server) => server.scope !== "plugin");
+    ctx.emit({
+      cwd,
+      servers,
+      total: servers.length,
+      // Plugin servers are not something the bridge controls; in a read-only snapshot they all
+      // read "disconnected", so they would only be noise here.
+      pluginServerCount: all.length - servers.length,
+      note: "Read-only snapshot, nothing is connected by this command: \"disconnected\" is normal, \"untrusted\" and \"disabled\" are the findings.",
+    });
+    return 0;
+  }
+  ctx.emit(await changeMcpTrust({ cwd, name, trusted: action === "trust", env: ctx.env }));
+  return 0;
+}
+
+async function agentVersion(agent, env) {
+  if (!agent) return null;
+  try {
+    const { stdout } = await execFileAsync(
+      agent.command,
+      agent.source === "path" ? ["--version"] : [agent.cli, "--version"],
+      { timeout: 15_000, env: { ...env, ...(agent.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {}) } },
+    );
+    return stdout.trim();
+  } catch (error) {
+    return `unavailable (${String(error.message).split("\n")[0]})`;
+  }
+}
+
+async function commandDoctor(argv, ctx) {
+  const { options } = parseArgs(argv, { flagOptions: { "--no-probe": "noProbe" }, command: "doctor" });
+  const environment = inspectEnvironment({ env: ctx.env, home: homedir() });
+  const problems = environmentProblems(environment);
+  const settings = readDesktopSettings(environment.settingsFile);
+  const account = problems.length === 0
+    ? loadAccountModels({ personal: environment.provider.personal, builtin: environment.provider.builtin })
+    : null;
+  const report = {
+    ok: problems.length === 0,
+    bridge: {
+      version: VERSION,
+      node: process.version,
+      nodePath: process.execPath,
+      runsDir: join(bridgeHome(ctx.env), "runs"),
+    },
+    zcode: {
+      app: environment.app?.path ?? null,
+      appVersion: environment.app?.version ?? null,
+      agent: environment.agent
+        ? {
+            source: environment.agent.source,
+            command: environment.agent.command,
+            args: environment.agent.args,
+            cliVersion: await agentVersion(environment.agent, ctx.env),
+          }
+        : null,
+    },
+    provider: {
+      builtinConfig: environment.provider.builtin,
+      personalConfig: environment.provider.personal,
+      personalConfigExists: environment.provider.personalExists,
+      // Whether a task can offer `account:<plan>/<model>` ids (src/account.js). Says where the key
+      // comes from, never what it is.
+      accountModels: account
+        ? { enabled: true, provider: account.accountProvider, keyFrom: `${account.keyProvider} in the personal provider config` }
+        : { enabled: false, reason: `no ${CODING_PLAN_PAIRS[0].keyProvider} key in the personal provider config` },
+    },
+    // Desktop settings mirrored into bridge-launched sessions (see src/settings.js).
+    desktopSettings: settings
+      ? {
+          file: environment.settingsFile,
+          memoryEnabled: settings.memoryEnabled === true,
+          nativeSearchEnhancementsEnabled: settings.nativeSearchEnhancementsEnabled !== false,
+          toolSearchMode: settings.toolSearchMode ?? "off",
+          askUserQuestionAutoResolutionEnabled: settings.askUserQuestionAutoResolutionEnabled !== false,
+          replyLanguage: settings.replyLanguage ?? null,
+        }
+      : null,
+    preinstalledTools: environment.preinstalledTools,
+    problems,
+  };
+  if (!options.noProbe && problems.length === 0) {
+    report.probe = await probeAgent({ env: ctx.env });
+    if (!report.probe.ok) report.ok = false;
+  }
+  ctx.emit(report);
+  return report.ok ? 0 : EXIT.environment;
+}
+
+const COMMANDS = {
+  run: commandRun,
+  start: commandStart,
+  wait: commandWait,
+  status: commandStatus,
+  log: commandLog,
+  stop: commandStop,
+  list: commandList,
+  show: commandShow,
+  sessions: commandSessions,
+  mcp: commandMcp,
+  doctor: commandDoctor,
+};
+
+/** @param {string[]} argv arguments after the program name */
+export async function main(argv, io = {}) {
+  const ctx = {
+    stdout: io.stdout ?? process.stdout,
+    stderr: io.stderr ?? process.stderr,
+    stdin: io.stdin ?? process.stdin,
+    env: io.env ?? process.env,
+    compact: argv.includes("--compact"),
+    debug: argv.includes("--debug"),
+  };
+  ctx.emit = (document) => ctx.stdout.write(`${JSON.stringify(document, null, ctx.compact ? 0 : 2)}\n`);
+
+  const [command, ...rest] = argv;
+  if (command === undefined || command === "--help" || command === "-h" || command === "help") {
+    ctx.stdout.write(`${HELP}\n`);
+    return 0;
+  }
+  if (command === "--version" || command === "-V") {
+    ctx.stdout.write(`${VERSION}\n`);
+    return 0;
+  }
+  try {
+    const handler = COMMANDS[command];
+    if (!handler) throw new BridgeError(`Unknown command "${command}". Run zcode-bridge --help.`, { kind: "usage" });
+    return await handler(rest, ctx);
+  } catch (error) {
+    const document = errorDocument(error);
+    ctx.stderr.write(`zcode-bridge: error: ${document.error.message}\n`);
+    if (ctx.debug) ctx.stderr.write(`${error?.stack ?? error}\n`);
+    ctx.emit(document);
+    return document.exitCode;
+  }
+}
+
+function isEntryPoint() {
+  try {
+    return Boolean(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint()) {
+  // Set exitCode rather than calling process.exit(): stdout may be a pipe, where a hard
+  // exit can drop the JSON document that was just written.
+  main(process.argv.slice(2)).then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (error) => {
+      process.stderr.write(`zcode-bridge: ${error?.stack ?? error}\n`);
+      process.exitCode = EXIT.taskFailed;
+    },
+  );
+}

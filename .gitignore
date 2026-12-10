@@ -1,0 +1,14 @@
+# Dependencies
+node_modules/
+
+# macOS
+.DS_Store
+
+# Local ZCode / agent-tooling state: per-machine skills links, subagent model
+# choices and files that plugin hooks drop into the workspace. .agents/ also holds
+# the pstack skills installed into this project, and skills/verify-lifecycle lives
+# there too: `npm run verify:lifecycle` works only where that directory is on disk.
+.zcode/
+.video_agent/
+.agents/
+.claude/

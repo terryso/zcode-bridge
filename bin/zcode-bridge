@@ -1,0 +1,51 @@
+#!/bin/sh
+# zcode-bridge launcher. Finds a Node.js runtime and runs src/cli.js.
+#
+# Runtime preference:
+#   1. $ZCODE_BRIDGE_NODE          — explicit path to a node binary
+#   2. node >= 20 on PATH
+#   3. the Node bundled inside ZCode.app (Electron, ELECTRON_RUN_AS_NODE=1) — the same
+#      runtime the desktop app uses to run zcode.cjs, so no system Node is required.
+set -eu
+
+# Resolve this script through symlinks so it also works from a bin directory on PATH.
+target=$0
+while [ -L "$target" ]; do
+  link=$(readlink "$target")
+  case $link in
+    /*) target=$link ;;
+    *) target=$(dirname -- "$target")/$link ;;
+  esac
+done
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$target")" && pwd -P)
+ENTRY=$SCRIPT_DIR/../src/cli.js
+
+NODE=""
+ELECTRON=0
+if [ -n "${ZCODE_BRIDGE_NODE:-}" ]; then
+  NODE=$ZCODE_BRIDGE_NODE
+elif command -v node >/dev/null 2>&1 && node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 20 ? 0 : 1)' 2>/dev/null; then
+  NODE=$(command -v node)
+else
+  for app in "${ZCODE_APP:-}" /Applications/ZCode.app "$HOME/Applications/ZCode.app"; do
+    [ -n "$app" ] || continue
+    helper=$app/Contents/Frameworks/ZCode\ Helper.app/Contents/MacOS/ZCode\ Helper
+    if [ -x "$helper" ]; then
+      NODE=$helper
+      ELECTRON=1
+      break
+    fi
+  done
+fi
+
+if [ -z "$NODE" ]; then
+  echo "zcode-bridge: no Node.js runtime found. Install Node.js 20+, or set ZCODE_BRIDGE_NODE, or install ZCode.app." >&2
+  exit 127
+fi
+
+if [ "$ELECTRON" = 1 ]; then
+  ELECTRON_RUN_AS_NODE=1
+  export ELECTRON_RUN_AS_NODE
+fi
+
+exec "$NODE" "$ENTRY" "$@"

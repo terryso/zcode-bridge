@@ -1,0 +1,72 @@
+---
+name: zcode-bridge
+description: Use when a task should be handed to ZCode (Z.ai's coding agent) from another agent or script - running a coding task in a repo, continuing an earlier ZCode session, planning before implementing, starting long tasks in the background, delegating to ZCode subagents, or checking what a ZCode run did. Also covers ZCode's MCP server trust when a task needs an MCP tool.
+keywords:
+  - zcode
+  - zcode-bridge
+  - ZCode
+  - launch task
+  - coding agent
+  - background task
+---
+
+# zcode-bridge
+
+Run real ZCode tasks from the shell and get a structured result back — the same role `claude -p` plays for Claude Code. ZCode keeps its own model, tools, plugins and skills; this only launches it and reports what happened.
+
+```bash
+B=<path to the zcode-bridge repository>/bin/zcode-bridge
+```
+
+Full reference: `<path to the zcode-bridge repository>/README.md`. Protocol notes: `<path to the zcode-bridge repository>/docs/protocol.md`.
+
+## Decide how to run
+
+| Situation | Command |
+|---|---|
+| Short task | `$B run "<task>" --cwd <repo>` — blocks, prints one JSON document |
+| May outlive your shell timeout | `$B start "<task>" --cwd <repo>` → `{"runId" …}`, then `$B wait <runId>` |
+| Follow-up on the same work | `$B run "<task>" --cwd <repo> --session <sessionId>` |
+| Only a plan, no changes | add `--mode plan` |
+| Long prompt | `$B run - --cwd <repo> <<'EOF' … EOF` |
+| Another model or reasoning level | `--model '<providerId>/<modelId>$<level>'`, e.g. `bigmodel-api/GLM-5.4$max`; without `$<level>` GLM-5.4 runs at `high` |
+| The task delegates to subagents, or runs a playbook that fans out | `$B start "<task>" --cwd <repo>` → `{"runId" …}`, then `$B wait <runId> --timeout 14400` (4 h). The run lasts until they report back; one arena run took 2 h 14 min |
+
+Write the task the way you would for a capable engineer who cannot ask questions: goal, relevant paths, constraints, how to verify. Nobody will answer prompts while it runs — permission prompts are answered by `--permission-policy` (default `allow`), questions are auto-continued.
+
+## Read the result
+
+- **Exit code first.** `0` is the only success. `1` task failed · `2` usage · `3` environment (run `$B doctor`) · `4` timeout · `5` stopped · `6` unknown run. On `4`, read `response` before anything else: the main agent may already be done, with only a background job still holding the run open (that case is read from the code, not yet seen in a real run).
+- Then the JSON: `ok`, `state`, `response` (the agent's final reply), `toolCalls`, `fileChanges`, `sessionId`, `effectiveMode`, `turnCount`, `usage`, `subagentUsage`.
+- **Exit code 0 does not mean the job got done.** The turn can succeed while the agent reports it could not do something. Check `warnings`, and check `toolCalls` / `fileChanges` against what the task asked for instead of trusting the wording of `response`. A `warnings` entry that says a tool call was **refused** names a step that did not run.
+- `show <runId>` prints the full transcript with every tool input and output.
+
+## Things that will surprise you
+
+- **Default mode is `guarded`**: the agent edits files and runs commands without stopping. When it runs a command ZCode flags as dangerous (`rm -rf`, `git push --force`, `git reset --hard`, …), the bridge approves it and lists it in `warnings` and `permissions[]`. Pass that list on to the user. `--mode yolo` behaves the same and keeps no record. For a read-only plan use `--mode plan`. When such a command must not run without a human, add `--permission-policy deny` (or use `--mode build --permission-policy deny`): the turn then still ends with exit code 0, so read `warnings` to learn what was refused.
+- **Plan mode is not carried over when you continue a session.** `$B run … --session <id>` after a plan run continues in `build` mode and can change files — that is how you approve a plan. To stay read-only, pass `--mode plan` again. The result's `warnings` reminds you when the bridge knows the session was last in plan.
+- **`stop` does not always end in exit code 5.** When the task finished before the stop landed, `$B stop` prints the task's own result and exit code (`0` or `1`). Read it like any other result.
+- **Subagents run in the background, and the run waits for them — with no upper bound.** The `Agent` tool only launches in the background: the agent ends its turn, then starts another when the subagent reports back. Two more things start turns of the agent's own: a running subagent's message to it, and ZCode's stall report (15 minutes without a finished model request or tool call, which a long-thinking model trips too). `$B run` follows that chain and returns the agent's last answer; `turnCount` says how many turns ran (2 for one delegated subagent). A run that delegates therefore takes much longer than its first turn — use `start` + `wait` with `--timeout 14400` (4 h; one arena run took 2 h 14 min), never a blocking `run` under a short timeout. If `status` shows `waiting for background work` for a long time with nothing new, a subagent is stuck: `stop` it.
+- **A failed subagent does not fail the run.** When a subagent fails, the run can still end with exit code 0, the last turn being the main agent reporting it. Look for `toolCalls[]` entries with `status: "error"` — the `Agent` call when the subagent could not start (`output` holds ZCode's error), the subagent's own calls, named by `agentType`, when it failed inside — and read `response`. What the subagents cost is in `subagentUsage`; `usage` is the main session's alone.
+- **Several sessions at once hit the plan's rate limit.** Model requests fail with HTTP 429 and ZCode retries them itself (1–60 s apart, up to 11 attempts). The bridge prints `⚠ model request rate-limited (HTTP 429) · <agent> · attempt N of 11` for each and counts them in `warnings`. Nothing to fix; the run is only slower. Fan out to fewer subagents at once to avoid it.
+- **Time and tokens are not quality.** In one arena run through this bridge, GLM-5.3 candidates delivered in 12–36 minutes on 0.7–1.6M tokens, while two GLM-5.4 (`high`) candidates took 84–88 minutes on 7.5–9.5M tokens — and the main agent and the cross-judge both ranked the GLM-5.4 candidates first and second. Judge a seat by what it delivers before changing `.zcode/pstack-models.md`.
+- **GLM-5.4 runs at `high` by default.** That is the bridge's choice; ZCode's own default is `max`. Pass `--thought-level max` (or `--model '…/GLM-5.4$max'`) to change it. Quote any model id that contains `$`.
+- **Role agents written with `account:<plan>/<model>` work.** The bridge makes those ids available from the coding-plan key ZCode has stored (`--no-account-models` turns that off). If one fails to start with `Account connection unavailable`, `warnings` says why unless the opt-out was passed; `bigmodel-api/<model>` works either way.
+- **MCP tools connect lazily.** If the task needs an MCP tool, say in the prompt: "if the tool is not in your list yet, wait for the server with WaitForMcpServers". Otherwise the agent may answer "tool does not exist" — with exit code 0.
+- **Workspace MCP servers need trust.** A server declared in `<repo>/.zcode/config.json` can run any command, so ZCode connects it only after the user has trusted that declaration. By default it is skipped and named in `warnings` / `mcpUntrusted`. `$B mcp status --cwd <repo>` shows the state. Trust it only for a repository the user vouches for: `$B run … --trust-workspace-mcp` (all of them) or `$B mcp trust <name> --cwd <repo>` (one). The trust is stored by ZCode and sticks, for the desktop app too; `$B mcp untrust <name> --cwd <repo>` withdraws it.
+- **One session, one thread of work.** For a new topic start a new session. Never continue a session that is running in the ZCode desktop app.
+- **Sessions started here do not show in the desktop app's sidebar**, but they are real: `$B sessions --cwd <repo>` lists them and `--session` continues them.
+- A simple turn costs tens of thousands of tokens (mostly cached system prompt), a run that delegates far more: one arena run (five candidates and a judge) took 2 h 14 min and about 40M tokens. Do not poll with extra runs; use `status` / `log --follow`.
+- **The agent's shell inherits the bridge's `PATH`.** With a minimal environment (`PATH=/usr/bin:/bin`) there is no `node` or `git` in it. In one run the agents found `/opt/homebrew/bin/node` themselves, but that is up to the model: when the caller's environment is minimal, say in the prompt where the tools are.
+- **When the plan's usage cap is reached, the run fails at once** — exit code 1, and ZCode's message with the reset time in `error.message`. Do not retry before that time.
+
+## When something fails
+
+```bash
+$B doctor                     # environment check, starts the agent once, no model call
+$B status <runId>             # state + last progress lines
+$B log <runId>                # readable progress, includes the agent's stderr
+$B mcp status --cwd <repo>    # MCP servers and their trust state
+```
+
+Report failures as they are, including the `error` object. Do not retry a failed task in a loop; each attempt costs tokens.

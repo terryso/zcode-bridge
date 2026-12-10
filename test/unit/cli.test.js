@@ -1,0 +1,252 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { fileURLToPath } from "node:url";
+import { main, HELP } from "../../src/cli.js";
+import { RunStore } from "../../src/runs.js";
+
+const FAKE_AGENT = fileURLToPath(new URL("../fixtures/fake-agent.mjs", import.meta.url));
+
+/** An isolated bridge home plus an empty ZCode data dir, which makes every task fail fast
+ *  with an environment error instead of starting a real session. */
+function sandbox(t, extraEnv = {}) {
+  const root = mkdtempSync(join(tmpdir(), "zcode-bridge-cli-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, ZCODE_BRIDGE_HOME: join(root, "bridge-home"), ...extraEnv };
+  delete env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE;
+  delete env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE;
+  const output = { stdout: "", stderr: "" };
+  const io = {
+    stdout: { write: (chunk) => (output.stdout += chunk, true) },
+    stderr: { write: (chunk) => (output.stderr += chunk, true) },
+    stdin: new PassThrough(),
+    env,
+    output,
+    root,
+  };
+  return io;
+}
+
+const json = (io) => JSON.parse(io.output.stdout);
+
+function withoutProvider(env) {
+  env.ZCODE_DATA_BASE_DIR = env.ZCODE_DATA_BASE_DIR ?? join(env.ZCODE_BRIDGE_HOME, "empty-data");
+  return env;
+}
+
+test("--help and --version", async (t) => {
+  const io = sandbox(t);
+  assert.equal(await main(["--help"], io), 0);
+  assert.equal(io.output.stdout, `${HELP}\n`);
+  assert.match(io.output.stdout, /zcode-bridge run \[text\]/);
+  io.output.stdout = "";
+  assert.equal(await main(["--version"], io), 0);
+  assert.equal(io.output.stdout, "0.1.0\n");
+});
+
+test("unknown commands and bad options are usage errors with a JSON document on stdout", async (t) => {
+  const io = sandbox(t);
+  assert.equal(await main(["frobnicate"], io), 2);
+  const document = json(io);
+  assert.equal(document.error.kind, "usage");
+  assert.match(document.error.message, /Unknown command "frobnicate"/);
+  assert.equal(document.exitCode, 2);
+  assert.match(io.output.stderr, /Unknown command/);
+  io.output.stdout = "";
+  assert.equal(await main(["run", "task", "--nope"], io), 2);
+  assert.match(json(io).error.message, /Unknown option "--nope"/);
+});
+
+test("run validates its input before touching ZCode", async (t) => {
+  const io = sandbox(t);
+  const run = async (...args) => {
+    io.output.stdout = "";
+    const code = await main(["run", ...args], { ...io, env: withoutProvider(io.env) });
+    return { code, document: json(io) };
+  };
+  assert.equal((await run()).document.error.kind, "usage");
+  assert.match((await run("   ")).document.error.message, /No task text/);
+  assert.match((await run("x", "--cwd", "/definitely/not/here")).document.error.message, /not an existing directory/);
+  assert.match((await run("x", "--mode", "turbo")).document.error.message, /Unknown --mode/);
+  assert.match((await run("x", "--permission-policy", "maybe")).document.error.message, /--permission-policy/);
+  assert.match((await run("x", "--trust-workspace-mcp", "--no-workspace-mcp")).document.error.message, /contradict each other/);
+  assert.match((await run("x", "--model", "no-slash")).document.error.message, /providerId\/modelId/);
+  assert.match((await run("x", "--timeout", "soon")).document.error.message, /--timeout/);
+  assert.match((await run("text", "--file", "/tmp/x")).document.error.message, /not both/);
+});
+
+test("an environment problem is reported once, with the fix, and recorded as a failed run", async (t) => {
+  const io = sandbox(t);
+  const code = await main(["run", "list the files"], { ...io, env: withoutProvider(io.env) });
+  assert.equal(code, 3);
+  const document = json(io);
+  assert.equal(document.state, "failed");
+  assert.equal(document.error.kind, "environment");
+  assert.match(document.error.message, /Built-in provider config not found/);
+  assert.match(document.error.message, /Fix: Start the ZCode desktop app/);
+  assert.ok(document.runId, "the failure is tied to a run");
+  assert.ok(document.files.result.endsWith("result.json"));
+
+  const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
+  assert.equal(store.readStatus(document.runId).state, "failed");
+  assert.equal(store.readResult(document.runId).error.kind, "environment");
+  io.output.stdout = "";
+  assert.equal(await main(["list"], io), 0);
+  assert.equal(json(io).runs[0].state, "failed");
+  assert.equal(json(io).runs[0].promptPreview, "list the files");
+  io.output.stdout = "";
+  assert.equal(await main(["show", document.runId], io), 0);
+  assert.equal(json(io).runId, document.runId);
+});
+
+test("task text can come from stdin or a file", async (t) => {
+  const io = sandbox(t);
+  const ioWithEnv = { ...io, env: withoutProvider(io.env) };
+  const piped = main(["run", "-"], ioWithEnv);
+  io.stdin.end("  a task from stdin\n");
+  assert.equal(await piped, 3);
+  assert.equal(
+    new RunStore({ home: io.env.ZCODE_BRIDGE_HOME }).readRequest(json(io).runId).text,
+    "  a task from stdin\n",
+    "file contents are passed through unchanged",
+  );
+
+  io.output.stdout = "";
+  const file = join(io.root, "task.md");
+  writeFileSync(file, "# Task\n- from a file\n");
+  assert.equal(await main(["run", "--file", file], ioWithEnv), 3);
+  assert.equal(new RunStore({ home: io.env.ZCODE_BRIDGE_HOME }).readRequest(json(io).runId).text, "# Task\n- from a file\n");
+
+  io.output.stdout = "";
+  assert.equal(await main(["run", "--compact", "x"], ioWithEnv), 3);
+  assert.equal(io.output.stdout.trim().split("\n").length, 1, "--compact prints a single line");
+});
+
+test("a new run defaults to guarded, a continued session keeps its mode unless --mode is given", async (t) => {
+  const io = sandbox(t);
+  const ioWithEnv = { ...io, env: withoutProvider(io.env) };
+  const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
+  const requestOf = () => store.readRequest(json(io).runId);
+
+  await main(["run", "x"], ioWithEnv);
+  assert.equal(requestOf().mode, "guarded");
+  assert.equal(requestOf().recordWire, false);
+  io.output.stdout = "";
+  await main(["run", "x", "--session", "sess_1"], ioWithEnv);
+  assert.equal(requestOf().mode, undefined, "continued session: keep the session's own mode");
+  assert.equal(requestOf().sessionId, "sess_1");
+  io.output.stdout = "";
+  await main(["run", "x", "--session", "sess_1", "--mode", "plan"], ioWithEnv);
+  assert.equal(requestOf().mode, "plan", "explicit --mode on a continued session is honored");
+  io.output.stdout = "";
+  await main(["run", "x", "--cwd", io.root, "--timeout", "90", "--record-wire", "--no-user-mcp", "--mcp-config", "/tmp/m.json"], ioWithEnv);
+  const request = requestOf();
+  assert.equal(request.cwd, io.root);
+  assert.equal(request.timeoutMs, 90_000);
+  assert.equal(request.recordWire, true);
+  assert.equal(request.includeUserMcp, false);
+  assert.equal(request.mcpConfig, "/tmp/m.json");
+  assert.equal(request.trustWorkspaceMcp, false);
+  io.output.stdout = "";
+  await main(["run", "x", "--trust-workspace-mcp"], ioWithEnv);
+  assert.equal(requestOf().trustWorkspaceMcp, true);
+  io.output.stdout = "";
+  await main(["run", "x", "--no-account-models"], ioWithEnv);
+  assert.equal(requestOf().accountModels, false, "off only when asked");
+  assert.match(HELP, /--no-account-models +Do not make account:<plan>\/<model> ids available \(default: on\)/);
+});
+
+test("the mcp command validates its arguments before starting anything", async (t) => {
+  const io = sandbox(t);
+  for (const [argv, pattern] of [
+    [["mcp", "approve", "x"], /Unknown MCP action "approve"/],
+    [["mcp", "status", "ws"], /takes no server name/],
+    [["mcp", "trust"], /needs a server name/],
+    [["mcp", "untrust"], /needs a server name/],
+    [["mcp", "trust", "x", "--cwd", "/definitely/not/here"], /not an existing directory/],
+    [["mcp", "trust", "x", "--nope"], /Unknown option "--nope"/],
+  ]) {
+    io.output.stdout = "";
+    assert.equal(await main(argv, io), 2, argv.join(" "));
+    assert.equal(json(io).error.kind, "usage");
+    assert.match(json(io).error.message, pattern);
+  }
+});
+
+test("commands on a missing run exit 6; list on an empty registry is fine", async (t) => {
+  const io = sandbox(t);
+  for (const command of [["wait"], ["status"], ["log"], ["stop"], ["show"], ["wait", "20990101-000000-abcdef"], ["status", "nope"]]) {
+    io.output.stdout = "";
+    assert.equal(await main(command, io), 6, command.join(" "));
+    assert.match(json(io).error.message, /Run not found/);
+    io.output.stdout = "";
+    assert.equal(await main(command, io), 6);
+  }
+  io.output.stdout = "";
+  assert.equal(await main(["list"], io), 0);
+  assert.deepEqual(json(io), { runs: [], total: 0 });
+});
+
+test("wait and list validate their numeric options", async (t) => {
+  const io = sandbox(t);
+  assert.equal(await main(["wait", "--timeout", "soon"], io), 2);
+  assert.equal(await main(["list", "--limit", "0"], io), 2);
+  assert.equal(await main(["list", "--limit", "lots"], io), 2);
+  assert.equal(await main(["sessions", "--limit", "0"], io), 2);
+});
+
+test("doctor reports problems offline and exits 3 when ZCode cannot be launched", async (t) => {
+  const io = sandbox(t);
+  const code = await main(["doctor", "--no-probe"], { ...io, env: withoutProvider(io.env) });
+  assert.equal(code, 3);
+  const report = json(io);
+  assert.equal(report.ok, false);
+  assert.equal(report.problems.length, 1);
+  assert.equal(report.probe, undefined, "--no-probe skips the live check");
+  assert.match(report.bridge.runsDir, /bridge-home\/runs$/);
+  assert.equal(typeof report.bridge.node, "string");
+});
+
+test("wait surfaces a worker that died without a result", async (t) => {
+  const io = sandbox(t);
+  const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
+  const run = store.create({ text: "orphaned", cwd: "/tmp" });
+  store.updateStatus(run.runId, { state: "running", pid: 2147483646 });
+  assert.equal(await main(["wait", run.runId], io), 1);
+  const document = json(io);
+  assert.equal(document.error.kind, "worker-lost");
+  assert.match(document.error.message, /exited without writing a result/);
+  assert.equal(store.readStatus(run.runId).state, "failed");
+
+  io.output.stdout = "";
+  const orphan = store.create({ text: "no worker ever started", cwd: "/tmp" });
+  store.updateStatus(orphan.runId, { state: "running", pid: 2147483646 });
+  assert.equal(await main(["log", orphan.runId, "--follow"], io), 1);
+  assert.match(io.output.stdout, /worker exited without a result/);
+});
+
+test("run reports an agent that exits mid-turn as a failed run: a document on stdout and exit 1", { timeout: 10_000 }, async (t) => {
+  const io = sandbox(t);
+  // A throwaway ZCode data dir and the fake agent are enough to get as far as the turn.
+  const v2 = join(io.root, "zcode-home", ".zcode", "v2");
+  mkdirSync(v2, { recursive: true });
+  writeFileSync(join(v2, "zcode-builtin.json"), "{}\n");
+  writeFileSync(join(v2, "provider_config.json"), "{}\n");
+  const env = {
+    ...io.env,
+    ZCODE_CLI_ENTRY: FAKE_AGENT,
+    ZCODE_DATA_BASE_DIR: join(io.root, "zcode-home"),
+    ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: join(v2, "zcode-builtin.json"),
+    ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: join(v2, "provider_config.json"),
+  };
+  assert.equal(await main(["run", "crash mid-turn", "--cwd", io.root, "--quiet"], { ...io, env }), 1);
+  const document = json(io);
+  assert.equal(document.state, "failed");
+  assert.equal(document.ok, false);
+  assert.equal(document.error.kind, "agent-exit");
+  assert.match(document.error.message, /exited before the turn ended.*exited with code 3/s);
+  assert.equal(new RunStore({ home: io.env.ZCODE_BRIDGE_HOME }).readStatus(document.runId).state, "failed");
+});

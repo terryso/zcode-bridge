@@ -1,0 +1,238 @@
+// Run registry: one directory per task under ~/.zcode-bridge/runs/<runId>/.
+//
+//   request.json   what was asked
+//   status.json    lifecycle (written atomically; safe to poll from another process)
+//   events.ndjson  curated progress events, one JSON object per line
+//   result.json    the final result document (same thing `run`/`wait` print)
+//   worker.log     human-readable progress + agent stderr
+//
+// A background task is just a detached worker process owning such a directory, so `wait`,
+// `status`, `log` and `stop` only need the filesystem — no daemon, socket or port.
+
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { randomBytes } from "node:crypto";
+
+export const RUN_FILES = {
+  request: "request.json",
+  status: "status.json",
+  events: "events.ndjson",
+  result: "result.json",
+  log: "worker.log",
+  wire: "wire.ndjson",
+};
+
+const RETENTION_DAYS_DEFAULT = 14;
+
+export function bridgeHome(env = process.env) {
+  return env.ZCODE_BRIDGE_HOME?.trim() || join(homedir(), ".zcode-bridge");
+}
+
+/** Sortable id: 20261208-231500-a1b2c3 (local time + 48 random bits). */
+export function createRunId(now = new Date()) {
+  const pad = (value, width = 2) => String(value).padStart(width, "0");
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  return `${stamp}-${randomBytes(3).toString("hex")}`;
+}
+
+function readJson(file) {
+  try {
+    return JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function writeJsonAtomic(file, value) {
+  const temporary = `${file}.${process.pid}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+  renameSync(temporary, file);
+}
+
+export function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === "EPERM";
+  }
+}
+
+export class RunStore {
+  constructor({ home = bridgeHome(), now = () => new Date() } = {}) {
+    this.home = home;
+    this.runsDir = join(home, "runs");
+    this.now = now;
+    // The registry holds prompts, tool inputs and outputs: owner-only.
+    mkdirSync(this.runsDir, { recursive: true, mode: 0o700 });
+  }
+
+  dir(runId) {
+    return join(this.runsDir, runId);
+  }
+
+  path(runId, file) {
+    return join(this.runsDir, runId, file);
+  }
+
+  exists(runId) {
+    return statSync(this.path(runId, RUN_FILES.status), { throwIfNoEntry: false })?.isFile() ?? false;
+  }
+
+  create(request) {
+    const runId = createRunId(this.now());
+    const dir = this.dir(runId);
+    mkdirSync(dir, { mode: 0o700 });
+    const createdAt = this.now().toISOString();
+    writeFileSync(this.path(runId, RUN_FILES.request), `${JSON.stringify({ ...request, runId }, null, 2)}\n`, { mode: 0o600 });
+    writeFileSync(this.path(runId, RUN_FILES.events), "", { mode: 0o600 });
+    writeJsonAtomic(this.path(runId, RUN_FILES.status), {
+      runId,
+      state: "starting",
+      pid: null,
+      sessionId: null,
+      cwd: request.cwd,
+      mode: request.mode ?? null,
+      promptPreview: preview(request.text),
+      createdAt,
+      updatedAt: createdAt,
+      finishedAt: null,
+    });
+    return { runId, dir, createdAt, files: this.files(runId) };
+  }
+
+  /** Paths of a run's files. `wire` is listed only when a --record-wire dump exists. */
+  files(runId) {
+    const wire = this.path(runId, RUN_FILES.wire);
+    return {
+      dir: this.dir(runId),
+      request: this.path(runId, RUN_FILES.request),
+      status: this.path(runId, RUN_FILES.status),
+      events: this.path(runId, RUN_FILES.events),
+      result: this.path(runId, RUN_FILES.result),
+      log: this.path(runId, RUN_FILES.log),
+      ...(existsSync(wire) ? { wire } : {}),
+    };
+  }
+
+  updateStatus(runId, patch) {
+    const current = this.readStatus(runId);
+    if (!current) return null;
+    const next = { ...current, ...patch, updatedAt: this.now().toISOString() };
+    writeJsonAtomic(this.path(runId, RUN_FILES.status), next);
+    return next;
+  }
+
+  appendEvents(runId, events) {
+    if (!events.length) return;
+    appendFileSync(this.path(runId, RUN_FILES.events), events.map((event) => `${JSON.stringify(event)}\n`).join(""));
+  }
+
+  appendLog(runId, text) {
+    if (text) appendFileSync(this.path(runId, RUN_FILES.log), text.endsWith("\n") ? text : `${text}\n`);
+  }
+
+  /** Opens the log for a long-lived writer (the worker) so lines land immediately. */
+  openLog(runId) {
+    return openSync(this.path(runId, RUN_FILES.log), "a", 0o600);
+  }
+
+  writeResult(runId, result) {
+    writeJsonAtomic(this.path(runId, RUN_FILES.result), result);
+  }
+
+  readStatus(runId) {
+    return readJson(this.path(runId, RUN_FILES.status));
+  }
+
+  readResult(runId) {
+    return readJson(this.path(runId, RUN_FILES.result));
+  }
+
+  readRequest(runId) {
+    return readJson(this.path(runId, RUN_FILES.request));
+  }
+
+  readEvents(runId, { tail = Infinity } = {}) {
+    let text;
+    try {
+      text = readFileSync(this.path(runId, RUN_FILES.events), "utf8");
+    } catch {
+      return [];
+    }
+    const lines = text.split("\n").filter(Boolean);
+    return lines.slice(-tail).flatMap((line) => {
+      try {
+        return [JSON.parse(line)];
+      } catch {
+        return []; // a partially written last line is simply not an event yet
+      }
+    });
+  }
+
+  /** Newest first. */
+  list() {
+    let names;
+    try {
+      names = readdirSync(this.runsDir);
+    } catch {
+      return [];
+    }
+    return names
+      .filter((name) => this.exists(name))
+      .sort()
+      .reverse()
+      .map((runId) => {
+        const status = this.readStatus(runId) ?? {};
+        const request = this.readRequest(runId) ?? {};
+        return {
+          runId,
+          state: status.state ?? "unknown",
+          sessionId: status.sessionId ?? null,
+          cwd: status.cwd ?? request.cwd ?? null,
+          mode: request.mode ?? null,
+          promptPreview: status.promptPreview ?? preview(request.text),
+          createdAt: status.createdAt ?? null,
+          finishedAt: status.finishedAt ?? null,
+          hasResult: Boolean(this.readResult(runId)),
+        };
+      });
+  }
+
+  latest({ state } = {}) {
+    return this.list().find((run) => !state || run.state === state)?.runId ?? null;
+  }
+
+  /** Deletes finished runs older than `retentionDays`. Returns the number removed. */
+  cleanup({ retentionDays = RETENTION_DAYS_DEFAULT } = {}) {
+    if (!(retentionDays > 0)) return 0;
+    const cutoff = this.now().getTime() - retentionDays * 86_400_000;
+    let removed = 0;
+    for (const run of this.list()) {
+      const finishedAt = Date.parse(run.finishedAt ?? run.createdAt ?? "");
+      if (!Number.isFinite(finishedAt) || finishedAt >= cutoff) continue;
+      if (!["completed", "failed", "stopped", "timeout"].includes(run.state)) continue;
+      rmSync(this.dir(run.runId), { recursive: true, force: true });
+      removed += 1;
+    }
+    return removed;
+  }
+}
+
+export function preview(text, max = 120) {
+  const flat = String(text ?? "").replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}

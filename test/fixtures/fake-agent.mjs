@@ -1,0 +1,693 @@
+#!/usr/bin/env node
+// A fake `zcode app-server` for unit tests: speaks the same NDJSON protocol, never calls a model.
+//
+//   runtime/capabilities                → {}
+//   session/echo                        → { echo: params }
+//   session/create                      → asks the host for runtime preferences first (reverse
+//                                         request), then returns what it was told
+//   session/permission                  → sends interaction/requestPermission, returns the answer
+//   session/reannounce                  → sends the same reverse request three times (like the
+//                                         real agent does every second while it waits)
+//   session/userinput                   → sends interaction/requestUserInput, returns the answer
+//   session/unhandled                   → sends a reverse request the host does not implement
+//   session/split                       → answers with a large result written in tiny chunks
+//   session/hang                        → never answers
+//   session/crash                       → writes to stderr and exits with code 3
+//   session/garbage                     → writes a non-JSON line, then answers
+//   session/send                        → one fake turn: turn.started + turn.completed (cancelled
+//                                         after session/stop). In a plan session it first asks
+//                                         the host for permission to run an MCP tool. In any
+//                                         session the prompt "run a dangerous command" asks
+//                                         first, like guarded mode does for `rm -rf`.
+//                                         "use an account model" asks the host for the
+//                                         credential of one account-plan model request, like an
+//                                         agent that runs on `account:bigmodel-…` does.
+//                                         "a rate-limited turn" has its model request refused
+//                                         once (HTTP 429) and reports the retry in telemetry.
+//                                         "fail a tool call" makes one call that ends with
+//                                         tool.updated kind "error", like an Agent call whose
+//                                         subagent cannot start; session/messages then holds
+//                                         that failed tool part.
+//                                         Three prompts stand in for a slower agent: "hold the
+//                                         turn" leaves the turn open until session/stop,
+//                                         "crash mid-turn" exits after accepting the prompt,
+//                                         "crash on stop" exits when asked to stop. Two stand
+//                                         for one that is slow to hand back what it remembers
+//                                         once the turn is over: "finish with slow messages"
+//                                         and "fail with slow messages" end the turn at once
+//                                         and then hold the session/messages answer for 400 ms.
+//                                         "launch a background job …" ends the turn at once and
+//                                         leaves a job behind that reports back in a turn of
+//                                         its own, the way a background subagent does (see
+//                                         scheduleBackground for the variants; its model requests
+//                                         are reported in telemetry, see subagentTelemetry). In
+//                                         the "…that finishes early" variants the job is done
+//                                         before the turn ends, so the reporting turn starts
+//                                         right after it, the way the real agent's does.
+//   session/read                        → the job list (projection.backgroundJobs)
+//   session/setModel, session/setThoughtLevel
+//                                       → pick a model and a level like the real agent: the level
+//                                         must be one the model supports
+//   provider/updateAccountConfig        → records the account state; applies it only when it is
+//                                         based on the builtin revision the agent really has
+//   session/messages, session/last      → what the fake agent remembers (answers, trust calls)
+//   mcp/list, workspace/mcp/trust       → workspace trust reviews, like the real agent's
+//   notify/...                          → notifications are echoed back as a "echo" notification
+
+import { createHash } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { resolve } from "node:path";
+
+let nextReverseId = 1;
+const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
+const reply = (id, result) => send({ id, result });
+const fail = (id, code, message, data) => send({ id, error: { code, message, data } });
+const sleep = (ms) => new Promise((settle) => setTimeout(settle, ms));
+
+const reverse = (method, params) =>
+  new Promise((resolve, reject) => {
+    const id = `server-${nextReverseId++}`;
+    pendingReverse.set(id, { resolve, reject });
+    send({ id, method, params });
+  });
+const pendingReverse = new Map();
+
+// What the fake agent remembers between requests; tests read it back through `session/last`.
+const memory = { modes: new Map(), trusted: new Set(), trustCalls: [], mcpLists: [], creates: [], permissionAnswers: [], order: [], accountConfigs: [], headerAnswers: [], modelCalls: [] };
+/** Tests live in another process: mirror what the agent remembers into FAKE_AGENT_STATE. */
+// Every bridge call starts a fresh agent process; real trust outlives a process, so the fake
+// agent reloads what the previous one remembered.
+if (process.env.FAKE_AGENT_STATE) {
+  try {
+    const saved = JSON.parse(readFileSync(process.env.FAKE_AGENT_STATE, "utf8"));
+    for (const name of saved.trusted ?? []) memory.trusted.add(name);
+    for (const key of ["trustCalls", "mcpLists", "creates", "permissionAnswers", "order", "accountConfigs", "headerAnswers", "modelCalls"]) memory[key].push(...(saved[key] ?? []));
+    for (const [sessionId, mode] of Object.entries(saved.modes ?? {})) memory.modes.set(sessionId, mode);
+  } catch {
+    // first process: nothing to remember yet
+  }
+}
+const persist = () => {
+  if (!process.env.FAKE_AGENT_STATE) return;
+  writeFileSync(
+    process.env.FAKE_AGENT_STATE,
+    JSON.stringify({
+      ...memory,
+      modes: Object.fromEntries(memory.modes),
+      trusted: [...memory.trusted],
+      // So that a test can end this process when a run it expected to finish never does.
+      pid: process.pid,
+    }),
+  );
+};
+const isPlan = (sessionId) => memory.modes.get(sessionId) === "plan";
+/** Which slow-agent prompt the open turn was sent with (one turn per process). */
+let openTurn = null;
+/** The turn is over; hold the session/messages answer so a test can act meanwhile. */
+let slowMessages = false;
+const digestOf = (name) => createHash("sha256").update(name).digest("hex");
+// Sends the event and returns nothing: wrapping it in another send() wrote a bare `true` frame.
+const event = (sessionId, turnId, type, payload) => {
+  send({ method: "session/event", params: { type, seq: 1, sessionId, turnId, payload } });
+};
+let nextTelemetrySeq = 1;
+/**
+ * One of the agent's telemetry notifications (measured on ZCode 0.18.4): they go out on the same
+ * connection for every session the agent runs, a subagent's included. The real agent sends one
+ * per streamed chunk as well; the fake agent sends only what the bridge reads.
+ */
+const telemetry = (sessionId, kind, fields) =>
+  send({ method: "v4/telemetry/event", params: { version: 1, eventId: `tel_${nextTelemetrySeq}`, eventSeq: nextTelemetrySeq++, occurredAt: Date.now(), sessionId, kind, ...fields } });
+
+// ---- models -------------------------------------------------------------------------------------
+// Like the real agent's list (measured on ZCode 0.18.4): three API-key models, each with the
+// levels low, high and max and "max" as its default, and the same three as account-plan models
+// once the host's account state was applied. A new session opens on the first one, and the
+// account family comes first.
+const ACCOUNT_PROVIDER = "account:bigmodel-individual-coding-plan";
+const MODEL_TABLE = [
+  ["bigmodel-api", "GLM-5.4", ["low", "high", "max"], "max"],
+  ["bigmodel-api", "GLM-5.3", ["low", "high", "max"], "max"],
+  ["bigmodel-api", "GLM-5.3-Flash", ["low", "high", "max"], "max"],
+];
+const entryOf = ([providerId, modelId, levels, defaultLevel]) => ({
+  ref: { providerId, modelId },
+  label: modelId,
+  reasoning: { levels: levels.map((value) => ({ value, label: value })), defaultLevel },
+});
+let accountEnabled = false;
+const availableModels = () => [
+  ...(accountEnabled ? MODEL_TABLE.map(([providerId, ...rest]) => [ACCOUNT_PROVIDER, ...rest]) : []),
+  ...MODEL_TABLE,
+].map(entryOf);
+/** What each session runs on; a session that was never told otherwise runs on ZCode's default. */
+const selections = new Map();
+const selectionOf = (sessionId) =>
+  selections.get(sessionId) ??
+  ((firstAvailable) => ({ providerId: firstAvailable.ref.providerId, modelId: firstAvailable.ref.modelId, options: { reasoningLevel: firstAvailable.reasoning.defaultLevel } }))(availableModels()[0]);
+// Like the real agent: the whole list in the session/create and session/resume answers, and only
+// the current model in every later snapshot (mapSessionSettings, modelAvailability "current").
+const modelSettings = (sessionId, modelAvailability = "current") => {
+  const current = selectionOf(sessionId);
+  const all = availableModels();
+  return {
+    current,
+    lastUsed: current,
+    available: modelAvailability === "all" ? all : all.filter((entry) => entry.ref.providerId === current.providerId && entry.ref.modelId === current.modelId),
+  };
+};
+/** What session/read, session/setMode, session/setModel and session/setThoughtLevel return. */
+const snapshotOf = (sessionId, options) => ({
+  session: { sessionId, mode: "build", title: null },
+  // Like every snapshot the real agent sends: a plan session reads "build".
+  settings: { permission: { mode: isPlan(sessionId) ? "build" : (memory.modes.get(sessionId) ?? "build") }, mode: { current: "build" }, model: modelSettings(sessionId, options?.modelAvailability) },
+  messages: [],
+});
+
+/** Like the real agent: `received` only says the state arrived. It is applied when it is based on the built-in revision this agent really has. */
+function accountStateApplies(params) {
+  const file = resolve(process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE ?? "");
+  try {
+    const revision = JSON.parse(readFileSync(file, "utf8")).revision;
+    return params.basedOnZCodeBuiltinRevision === `zcode-builtin:${revision}:${createHash("sha256").update(file).digest("hex")}`;
+  } catch {
+    return false;
+  }
+}
+
+// ---- background work ----------------------------------------------------------------------------
+/** The job a "launch a background job …" prompt leaves behind, as `session/read` lists it. */
+let job = null;
+const FOLLOW_UP = { turnId: "turn_2", inputId: "note-1", messageId: "user_note-1" };
+/** The turn `session/read` reports as running, which is what the real agent's snapshot says. */
+let activeTurnId = null;
+/** How long `session/read` takes to answer (the "with a slow read" variant). */
+let readDelayMs = 0;
+/** How a held turn ends when asked to stop: "cancel" answers with a cancelled turn, "exit" exits. */
+let onStop = "cancel";
+/**
+ * A background job finishes, and the agent starts a turn of its own to report it. What the real
+ * agent does at a smaller scale: the status changes first, the turn follows a moment later.
+ * Variants, by what the prompt says: "that stays running" never finishes; "that fails" ends the
+ * reporting turn as failed; "that never reports back" finishes without a turn following;
+ * "without a timestamp" finishes with no completedAt; "and hold the follow-up" leaves the
+ * reporting turn open until session/stop ("and exit on stop" exits then instead);
+ * "and crash" exits once the turn has begun; "that finishes early" has the job done
+ * before the prompt's turn ends, so the reporting turn starts right after that turn,
+ * the moment the real agent's does. In "…with a slow read" session/read takes longer
+ * than that, and in "…with a late announcement" the snapshot reports the turn before
+ * its turn.started goes out. "…with a slow read, a late report" widens the moment for
+ * a test that has to act in it: the read takes 300 ms and the reporting turn starts
+ * 120 ms after the prompt's turn ended.
+ */
+function scheduleBackground(kind, sessionId) {
+  job = { taskId: "task_1", toolCallId: "call_job", toolName: "Agent", taskKind: "subagent", description: "read a file", status: "running", startedAt: new Date().toISOString() };
+  // Like the real agent when it launches one: a session.updated naming the agent, its type and
+  // its session, before the subagent has done anything.
+  event(sessionId, "turn_1", "session.updated", { agentId: "agent_1", taskId: "task_1", agentType: "fake-worker", background: true, childSessionId: CHILD_SESSION, parentToolCallId: "call_job", status: "running" });
+  if (kind.includes("that stays running")) return;
+  if (kind.includes("hold the follow-up") && kind.includes("exit on stop")) onStop = "exit";
+  readDelayMs = kind.includes("with a slow read") ? (kind.includes("a late report") ? 300 : 60) : 0;
+  setTimeout(() => {
+    subagentTelemetry(kind);
+    subagentToolCall(sessionId);
+    const finished = new Date().toISOString();
+    job = { ...job, status: "completed", ...(kind.includes("without a timestamp") ? {} : { completedAt: finished }) };
+    if (kind.includes("that never reports back")) return;
+    // A job that finishes while the prompt's turn is still running: the report waits for that turn (see session/send).
+    if (kind.includes("finishes early")) return;
+    setTimeout(() => startFollowUp(kind, sessionId), 60);
+  }, kind.includes("finishes early") ? 100 : 150);
+}
+
+/** The session of the fake subagent's own, as the real agent's child sessions are named on the wire. */
+const CHILD_SESSION = "sess_child";
+/**
+ * The fake subagent's model requests as telemetry reports them: two that were answered, each
+ * with its use and the chunks it streamed, and — when the prompt says "that is rate-limited" —
+ * one attempt before them that the plan refused (HTTP 429) and ZCode retried, like real
+ * candidates that started at once (measured on ZCode 0.18.4: twelve such retries among three of
+ * them, delays of 1.3–30.3 s).
+ */
+function subagentTelemetry(kind) {
+  const request = { providerId: ACCOUNT_PROVIDER, modelId: "GLM-5.3-Flash", querySource: "subagent" };
+  if (kind.includes("rate-limited")) {
+    telemetry(CHILD_SESSION, "model.request.status", { ...request, requestId: "req_sub_0", status: "model_request_failed", attempt: 1, maxAttempts: 11, durationMs: 795, reason: "rate_limited", statusCode: 429, retryable: true });
+    telemetry(CHILD_SESSION, "model.request.status", { ...request, requestId: "req_sub_0", status: "model_retry_scheduled", attempt: 1, maxAttempts: 11, durationMs: 795, reason: "rate_limited", statusCode: 429, delayMs: 6600 });
+  }
+  // Like the real agent: one notification per streamed chunk (it sends tens of thousands per hour).
+  for (const [index, channel] of ["thought", "thought", "text"].entries()) {
+    telemetry(CHILD_SESSION, "stream.chunk", { requestId: "req_sub_1", channel, chunkLength: 24, firstChunk: index === 0, assistantMessageId: "msg_sub_1" });
+  }
+  telemetry(CHILD_SESSION, "usage.delta", { requestId: "req_sub_1", inputTokens: 30, outputTokens: 5, totalTokens: 35, reasoningTokens: 0, cacheReadTokens: 20, cacheWriteTokens: 0 });
+  telemetry(CHILD_SESSION, "usage.delta", { requestId: "req_sub_2", inputTokens: 40, outputTokens: 7, totalTokens: 47, reasoningTokens: 0, cacheReadTokens: 30, cacheWriteTokens: 0 });
+}
+
+/**
+ * The subagent does its work while the job is running, and its tool calls are announced on the
+ * session's stream like the real agent does (measured on ZCode 0.18.4): three `tool.updated`
+ * events under a `tool_subagent_<agent>_<call>` id, with the input and the agent's type only on
+ * the first, and no `model.streaming` event before them. Nothing of it is in `session/messages`.
+ */
+function subagentToolCall(sessionId) {
+  const call = {
+    toolCallId: "tool_subagent_agent_1_call_sub",
+    toolName: "Read",
+    agentId: "agent_1",
+    agentType: "fake-worker",
+    background: true,
+    childSessionId: CHILD_SESSION,
+    childToolCallId: "call_sub",
+    parentToolCallId: "call_job",
+  };
+  const startedAt = Date.now() - 2;
+  event(sessionId, FOLLOW_UP.turnId, "tool.updated", { ...call, kind: "scheduled", input: { file_path: "/workspace/package.json" } });
+  event(sessionId, FOLLOW_UP.turnId, "tool.updated", { ...call, kind: "started", startedAt });
+  event(sessionId, FOLLOW_UP.turnId, "tool.updated", {
+    ...call,
+    kind: "result",
+    duration: 2,
+    result: { success: true, content: '{"version": "0.1.0"}', perf: { totalMs: 2 } },
+  });
+}
+
+/**
+ * A call that fails before it produces a result, the way the real agent reports one (measured on
+ * ZCode 0.18.4: an `Agent` call whose subagent could not start). The call is announced, starts
+ * and ends with kind "error", where the error is an object; the turn itself still ends in
+ * success. `session/messages` then keeps the message as a string in `state.error`, with no output.
+ */
+let failedCall = null;
+function failingToolCall({ sessionId, envelope, userMessageId }) {
+  const callId = "call_fail";
+  const startedAt = Date.now() - 3;
+  const message = "Cannot start subagent: Account connection unavailable [reason=account-connection-unavailable]";
+  const input = { subagent_type: "fake-worker", prompt: "read a file" };
+  failedCall = { userMessageId, callId, input, startedAt, message };
+  envelope("model.streaming", { kind: "tool_call", toolCallId: callId, toolName: "Agent", input });
+  event(sessionId, "turn_1", "tool.updated", { toolCallId: callId, toolName: "Agent", kind: "scheduled", inputOmitted: true, inputRef: "model_stream" });
+  event(sessionId, "turn_1", "tool.updated", { toolCallId: callId, toolName: "Agent", kind: "started", startedAt });
+  event(sessionId, "turn_1", "tool.updated", {
+    toolCallId: callId,
+    kind: "error",
+    error: { type: "configuration_error", message, code: "CONFIGURATION_ERROR", detail: "reason=account-connection-unavailable", stack: `Error: ${message}` },
+  });
+  event(sessionId, "turn_1", "tool.updated", { kind: "batch", toolCallIds: [callId], successCount: 0, errorCount: 1 });
+}
+
+/** The agent starts a turn of its own to report the job, and ends it unless held. */
+function startFollowUp(kind, sessionId) {
+  activeTurnId = FOLLOW_UP.turnId;
+  event(sessionId, FOLLOW_UP.turnId, "turn.started", { turnNumber: 1, input: "<task-notification>…", messageId: FOLLOW_UP.messageId, inputId: FOLLOW_UP.inputId });
+  if (kind.includes("hold the follow-up")) {
+    openTurn = kind;
+    return;
+  }
+  if (kind.includes("and crash")) {
+    persist(); // exit() skips the persist() after the handler
+    process.exit(3);
+  }
+  activeTurnId = null;
+  if (kind.includes("that fails")) {
+    event(sessionId, FOLLOW_UP.turnId, "turn.failed", { inputId: FOLLOW_UP.inputId, response: "", error: { message: "background failure" } });
+    return;
+  }
+  event(sessionId, FOLLOW_UP.turnId, "turn.completed", {
+    inputId: FOLLOW_UP.inputId,
+    response: "background answer",
+    resultType: "success",
+    duration: 11,
+    usage: { totalTokens: 7, modelRequestCount: 2 },
+  });
+}
+
+const methods = {
+  "runtime/capabilities": async () => ({}),
+  "session/echo": async (params) => ({ echo: params }),
+  "session/create": async (params) => {
+    const sessionId = params.sessionId ?? "sess_fake";
+    const preferences = await reverse("session/requestRuntimePreferences", { sessionId, scope: "runtime-materialization" });
+    memory.modes.set(sessionId, params.mode ?? "build");
+    memory.creates.push({ method: "session/create", mode: params.mode, mcpServers: params.mcpServers ?? null, model: params.model ?? null, thoughtLevel: params.thoughtLevel ?? null });
+    const plan = isPlan(sessionId);
+    return {
+      session: { sessionId, mode: "build", title: params.title ?? null },
+      // Like the real agent: nothing in the snapshot says "plan"; a plan session reads "build".
+      settings: { permission: { mode: plan ? "build" : (params.mode ?? "build") }, mode: { current: "build" }, model: modelSettings(sessionId, "all") },
+      messages: [],
+    };
+  },
+  "session/resume": async (params) => {
+    if (params.sessionId !== "sess_known") throw new Error("unknown session");
+    memory.creates.push({ method: "session/resume", mode: params.mode, mcpServers: params.mcpServers ?? null });
+    memory.modes.set(params.sessionId, "build"); // like the real agent: plan is not restored
+    return {
+      session: { sessionId: params.sessionId, mode: "build", title: "resumed" },
+      settings: { permission: { mode: "yolo" }, mode: { current: "build" }, model: modelSettings(params.sessionId, "all") },
+      messages: [],
+    };
+  },
+  "session/setMode": async (params) => {
+    memory.creates.push({ method: "session/setMode", mode: params.mode });
+    memory.modes.set(params.sessionId, params.mode ?? "build");
+    return {
+      session: { sessionId: params.sessionId, mode: "build", title: "resumed" },
+      settings: { permission: { mode: params.mode === "plan" ? "build" : (params.mode ?? "build") }, mode: { current: "build" }, model: modelSettings(params.sessionId) },
+      messages: [],
+    };
+  },
+  "session/setModel": async (params) => {
+    memory.modelCalls.push({ method: "session/setModel", ...params });
+    const entry = availableModels().find((candidate) => candidate.ref.providerId === params.model.providerId && candidate.ref.modelId === params.model.modelId);
+    // Like the real agent (measured on ZCode 0.18.4): a model it does not list, or a level the
+    // model does not have, is refused, each with its own wording.
+    if (!entry) throw new Error(`Provider Registry 中不存在 Model: ${params.model.providerId}/${params.model.modelId}`);
+    if (!entry.reasoning.levels.some((level) => level.value === params.model.options?.reasoningLevel)) {
+      throw new Error(`Reasoning effort "${params.model.options?.reasoningLevel}" is not supported by ${params.model.providerId}/${params.model.modelId}`);
+    }
+    selections.set(params.sessionId, { ...params.model });
+    return snapshotOf(params.sessionId);
+  },
+  "session/setThoughtLevel": async (params) => {
+    memory.modelCalls.push({ method: "session/setThoughtLevel", ...params });
+    const current = selectionOf(params.sessionId);
+    const entry = availableModels().find((candidate) => candidate.ref.providerId === current.providerId && candidate.ref.modelId === current.modelId);
+    if (!entry?.reasoning.levels.some((level) => level.value === params.thoughtLevel)) throw new Error(`Unsupported reasoning effort: ${params.thoughtLevel}`);
+    selections.set(params.sessionId, { ...current, options: { reasoningLevel: params.thoughtLevel } });
+    return snapshotOf(params.sessionId);
+  },
+  "session/read": async (params) => {
+    if (readDelayMs) {
+      persist(); // "session/read" is in memory.order already: a test can act while the answer is held back
+      await sleep(readDelayMs);
+    }
+    return {
+      ...snapshotOf(params.sessionId),
+      projection: {
+        sessionId: params.sessionId,
+        status: activeTurnId ? "running" : "idle",
+        currentTurnId: activeTurnId ?? undefined,
+        turnCount: 1,
+        backgroundJobs: job ? [job] : [],
+      },
+    };
+  },
+  "provider/updateAccountConfig": async (params) => {
+    memory.accountConfigs.push(params);
+    const applies = accountStateApplies(params);
+    // FAKE_AGENT_IGNORE_ACCOUNT stands in for a ZCode that acknowledges the state and does not apply it.
+    if (applies && process.env.FAKE_AGENT_IGNORE_ACCOUNT !== "1") accountEnabled = true;
+    return { receivedRevision: params.revision, providerCount: Object.keys(params.providers ?? {}).length, status: "received" };
+  },
+  "session/subscribe": async (params) => ({ sessionId: params.sessionId, eventSeq: 0, events: [] }),
+  "session/send": async (params, id) => {
+    const { sessionId, inputId, content } = params;
+    if (content === "run a dangerous command") {
+      // Like the real agent in guarded mode for `rm -rf`: it asks before the call runs, and the
+      // turn still ends as success when the answer is no (measured on ZCode 0.18.4).
+      memory.permissionAnswers.push(
+        await reverse("interaction/requestPermission", {
+          requestId: `perm_${inputId}`,
+          toolCallId: `call_${inputId}`,
+          sessionId,
+          toolName: "Bash",
+          riskLevel: "high",
+          reason: "Dangerous command requires your approval for this execution",
+          input: { command: "rm -rf build" },
+          options: [],
+        }),
+      );
+    }
+    if (isPlan(sessionId)) {
+      memory.permissionAnswers.push(
+        await reverse("interaction/requestPermission", {
+          requestId: `perm_${inputId}`,
+          toolCallId: `call_${inputId}`,
+          sessionId,
+          toolName: "mcp__ws__write",
+          riskLevel: "medium",
+          reason: "Plan mode requires approval for MCP tools that are not read-only",
+          input: { text: "x" },
+          options: [],
+        }),
+      );
+    }
+    if (content === "use an account model") {
+      // Like an agent that runs a request on an account-plan model: it asks its host for the
+      // credential first. What the key was is not remembered, only whether one came.
+      let answer = {};
+      let notImplemented = false;
+      try {
+        answer = await reverse("interaction/requestProviderRuntimeHeaders", {
+          requestId: `hdr_${inputId}`,
+          sessionId,
+          workspace: { workspacePath: process.cwd(), workspaceKey: process.cwd() },
+          modelSelection: { providerId: ACCOUNT_PROVIDER, modelId: "GLM-5.3-Flash" },
+          providerId: ACCOUNT_PROVIDER,
+          accountAccess: { type: "zhipu-account", accountType: "bigmodel", mode: "individual-coding-plan", entitled: true },
+          reason: "model-request",
+        });
+      } catch (error) {
+        // A host that does not answer at all (-32601): the request fails, as it would in the real agent.
+        notImplemented = /does not implement/.test(error.message);
+      }
+      memory.headerAnswers.push({
+        headersApplied: answer.headersApplied === true,
+        hasKey: typeof answer.requestAuth?.apiKey === "string" && answer.requestAuth.apiKey.length > 0,
+        ...(notImplemented ? { notImplemented: true } : {}),
+      });
+    }
+    const envelope = (type, payload) => event(sessionId, "turn_1", type, payload);
+    activeTurnId = "turn_1";
+    envelope("turn.started", { inputId, messageId: `user_${inputId}` });
+    if (content === "a rate-limited turn") {
+      // The session's own request, refused once and retried: reported like a subagent's, under
+      // the session's own id and with querySource "main_turn".
+      const request = { requestId: `req_${inputId}`, providerId: ACCOUNT_PROVIDER, modelId: "GLM-5.4", querySource: "main_turn" };
+      telemetry(sessionId, "model.request.status", { ...request, status: "model_request_failed", attempt: 2, maxAttempts: 11, durationMs: 1349, reason: "rate_limited", statusCode: 429, retryable: true });
+      telemetry(sessionId, "model.request.status", { ...request, status: "model_retry_scheduled", attempt: 2, maxAttempts: 11, durationMs: 1349, reason: "rate_limited", statusCode: 429, delayMs: 2900 });
+    }
+    if (content === "fail a tool call") {
+      failingToolCall({ sessionId, envelope, userMessageId: `user_${inputId}` });
+    }
+    if (content === "crash mid-turn") {
+      reply(id, { sessionId, accepted: true });
+      await sleep(20); // the host must have accepted the turn before the agent goes away
+      persist(); // exit() skips the persist() after the handler
+      process.exit(3);
+    }
+    if (content === "hold the turn" || content === "crash on stop") {
+      openTurn = content;
+      return { sessionId, accepted: true };
+    }
+    if (content.startsWith("launch a background job") && content.includes("finishes early")) {
+      // The job is done while the prompt's turn is still running, and the report goes out in a
+      // turn that starts the moment that turn is over — sometimes before session/read answers,
+      // sometimes after the snapshot already shows it (measured on the real agent: 8 ms).
+      scheduleBackground(content, sessionId);
+      setTimeout(() => {
+        activeTurnId = null;
+        envelope("turn.completed", { inputId, response: "launched in the background", resultType: "success", duration: 7, usage: { totalTokens: 5, modelRequestCount: 1 } });
+        if (content.includes("with a late announcement")) activeTurnId = FOLLOW_UP.turnId;
+        const reportDelay = content.includes("with a late announcement") ? 80 : content.includes("a late report") ? 120 : 20;
+        setTimeout(() => startFollowUp(content, sessionId), reportDelay);
+      }, 400);
+      return { sessionId, accepted: true };
+    }
+    if (content.startsWith("launch a background job")) {
+      // The turn ends with the job still running; the answer comes in a turn the agent starts itself.
+      activeTurnId = null;
+      envelope("turn.completed", { inputId, response: "launched in the background", resultType: "success", duration: 7, usage: { totalTokens: 5, modelRequestCount: 1 } });
+      scheduleBackground(content, sessionId);
+      return { sessionId, accepted: true };
+    }
+    const failing = content === "fail with slow messages";
+    if (failing || content === "finish with slow messages") {
+      slowMessages = true;
+      send(
+        envelope(failing ? "turn.failed" : "turn.completed", {
+          inputId,
+          ...(failing
+            ? { response: "", error: { message: "fake failure" } }
+            : { response: "fake answer", resultType: "success", duration: 7, usage: { totalTokens: 5 } }),
+        }),
+      );
+      return { sessionId, accepted: true };
+    }
+    envelope("turn.completed", { inputId, response: "fake answer", resultType: "success", duration: 7, usage: { totalTokens: 5 } });
+    return { sessionId, accepted: true };
+  },
+  "session/stop": async (params) => {
+    if (openTurn === "crash on stop" || (openTurn?.includes("hold the follow-up") && onStop === "exit")) {
+      await sleep(20);
+      persist(); // exit() skips the persist() after the handler
+      process.exit(3);
+    }
+    const followUp = openTurn?.includes("hold the follow-up");
+    openTurn = null;
+    activeTurnId = null;
+    send({
+      method: "session/event",
+      params: {
+        type: "turn.completed",
+        seq: 2,
+        sessionId: params.sessionId,
+        turnId: followUp ? FOLLOW_UP.turnId : "turn_1",
+        payload: { resultType: "cancelled", response: "", ...(followUp ? { inputId: FOLLOW_UP.inputId } : {}) },
+      },
+    });
+    return { accepted: true };
+  },
+  "session/messages": async () => {
+    if (slowMessages) {
+      persist(); // "session/messages" is in memory.order already: a test can see the read is out
+      await sleep(400);
+    }
+    if (!failedCall) return { messages: [] };
+    return {
+      messages: [
+        { info: { role: "user", messageId: failedCall.userMessageId, semantics: { origin: "real_user" } }, parts: [{ type: "text", text: "fail a tool call" }] },
+        {
+          info: { role: "assistant", parentMessageId: failedCall.userMessageId },
+          parts: [
+            {
+              type: "tool",
+              callId: failedCall.callId,
+              tool: "Agent",
+              state: {
+                input: failedCall.input,
+                status: "error",
+                error: failedCall.message,
+                startedAt: failedCall.startedAt,
+                completedAt: failedCall.startedAt + 3,
+                metadata: {},
+              },
+            },
+          ],
+        },
+      ],
+    };
+  },
+  "session/last": async () => ({
+    permissionAnswers: memory.permissionAnswers,
+    trustCalls: memory.trustCalls,
+    mcpLists: memory.mcpLists,
+    creates: memory.creates,
+    order: memory.order,
+    trusted: [...memory.trusted],
+    accountConfigs: memory.accountConfigs,
+    headerAnswers: memory.headerAnswers,
+    modelCalls: memory.modelCalls,
+  }),
+  "mcp/list": async (params) => {
+    memory.mcpLists.push(params);
+    const statuses = {};
+    // No list from the host → report what the workspace config declares, like the real agent.
+    let declared = params.mcpServers;
+    if (!declared) {
+      let config = {};
+      try {
+        config = JSON.parse(readFileSync(`${params.workspace.workspacePath}/.zcode/config.json`, "utf8"));
+      } catch {
+        config = {};
+      }
+      declared = Object.entries(config.mcp?.servers ?? {}).map(([name, entry]) => ({ name, scope: "workspace", ...entry }));
+    }
+    for (const server of declared) {
+      if (server.scope !== "workspace") continue;
+      const transport = server.command ? "stdio" : server.type;
+      statuses[server.name] = {
+        status: memory.trusted.has(server.name) ? "disconnected" : "untrusted",
+        transport,
+        toolCount: 0,
+        updatedAt: new Date().toISOString(),
+        workspaceTrust: {
+          declarationDigest: digestOf(server.name),
+          sourcePaths: [`${params.workspace.workspacePath}/.zcode/config.json`],
+          display: `{"command": "${server.command ?? server.url}"}`,
+          trusted: memory.trusted.has(server.name),
+          configuredEnabled: true,
+          transport,
+        },
+      };
+    }
+    return { statuses };
+  },
+  "workspace/mcp/trust": async (params) => {
+    memory.trustCalls.push(params);
+    if (params.serverName === "flaky") return { accepted: false, reasonCode: "workspace_mcp_trust_unavailable" };
+    if (params.trusted) memory.trusted.add(params.serverName);
+    else memory.trusted.delete(params.serverName);
+    return { accepted: true };
+  },
+  "session/permission": async (params) => ({ answer: await reverse("interaction/requestPermission", { requestId: "perm_1", sessionId: "sess_fake", toolName: "Write", riskLevel: "medium", reason: "side effects", input: { file_path: "/tmp/x" }, options: [] }) }),
+  "session/reannounce": async () => {
+    const answers = await Promise.all([1, 2, 3].map(() => reverse("interaction/requestPermission", { requestId: "perm_same", sessionId: "sess_fake", toolName: "Bash", riskLevel: "high", input: { command: "rm -rf x" } })));
+    return { answers };
+  },
+  "session/userinput": async (params) => ({ answer: await reverse("interaction/requestUserInput", { requestId: "ask_1", sessionId: "sess_fake", toolName: params.toolName ?? "AskUserQuestion", prompt: "Which color?", questions: [{ question: "Which color?", header: "Color", options: [{ value: "red", label: "red" }] }], schema: params.plan ? { interaction: "plan_approval", toolName: "ExitPlanMode" } : undefined }) }),
+  "session/unhandled": async () => {
+    try {
+      await reverse("interaction/requestSomethingElse", {});
+      return { error: null };
+    } catch (caught) {
+      return { error: { code: caught.code, message: caught.message } };
+    }
+  },
+  "session/split": async (_params, id) => {
+    const payload = "x".repeat(300_000);
+    const frame = `${JSON.stringify({ id, result: { payload } })}\n`;
+    // Write in 7-byte slices with a delay: the client must reassemble the frame.
+    for (let index = 0; index < frame.length; index += 7) {
+      process.stdout.write(frame.slice(index, index + 7));
+      if (index % 700 === 0) await sleep(1);
+    }
+    return undefined; // already answered
+  },
+  "session/hang": async () => new Promise(() => {}),
+  "session/crash": async () => {
+    process.stderr.write("fatal: simulated agent crash\n");
+    process.exit(3);
+  },
+  "session/garbage": async () => {
+    process.stdout.write("this is not json\n");
+    return { ok: true };
+  },
+};
+
+createInterface({ input: process.stdin }).on("line", async (line) => {
+  let message;
+  try {
+    message = JSON.parse(line);
+  } catch {
+    return;
+  }
+  // A response to one of our reverse requests.
+  if ((message.result !== undefined || message.error !== undefined) && pendingReverse.has(message.id)) {
+    const { resolve, reject } = pendingReverse.get(message.id);
+    pendingReverse.delete(message.id);
+    if (message.error) reject(Object.assign(new Error(message.error.message), { code: message.error.code }));
+    else resolve(message.result);
+    return;
+  }
+  if (message.id === undefined) {
+    // notification from the host → echo it back
+    send({ method: "echo", params: { method: message.method, params: message.params } });
+    return;
+  }
+  const handler = methods[message.method];
+  if (!handler) {
+    fail(message.id, -32601, `fake agent: method not found: ${message.method}`);
+    return;
+  }
+  memory.order.push(message.method);
+  try {
+    const result = await handler(message.params ?? {}, message.id);
+    persist();
+    if (result !== undefined) reply(message.id, result);
+  } catch (error) {
+    persist();
+    fail(message.id, -32000, error.message);
+  }
+});

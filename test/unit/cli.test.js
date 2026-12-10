@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { spawn } from "node:child_process";
+import { mkdtempSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -532,4 +532,60 @@ test("the latest run is the one created last, also when two were created inside 
     await main([command], io);
     assert.equal(json(io).runId, "20261211-010000-000001", command);
   }
+});
+
+test("every file of a run record is for its owner only", { timeout: 10_000 }, async (t) => {
+  const io = sandbox(t);
+  const v2 = join(io.root, "zcode-home", ".zcode", "v2");
+  mkdirSync(v2, { recursive: true });
+  writeFileSync(join(v2, "zcode-builtin.json"), "{}\n");
+  writeFileSync(join(v2, "provider_config.json"), "{}\n");
+  const env = {
+    ...io.env,
+    ZCODE_CLI_ENTRY: FAKE_AGENT,
+    ZCODE_DATA_BASE_DIR: join(io.root, "zcode-home"),
+    ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: join(v2, "zcode-builtin.json"),
+    ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: join(v2, "provider_config.json"),
+  };
+  const mode = (file) => statSync(file).mode & 0o777;
+
+  await main(["run", "hello", "--cwd", io.root, "--record-wire", "--quiet", "--compact"], { ...io, env });
+  const { files } = json(io);
+  for (const file of Object.values(files).filter((path) => path !== files.dir)) {
+    assert.equal(mode(file), 0o600, file);
+  }
+
+  io.output.stdout = "";
+  await main(["start", "hello", "--cwd", io.root, "--record-wire", "--quiet", "--compact"], { ...io, env });
+  const started = json(io);
+  await main(["wait", started.runId, "--compact"], { ...io, env });
+  for (const file of Object.values(started.files).filter((path) => path !== started.files.dir)) {
+    assert.equal(mode(file), 0o600, file);
+  }
+});
+
+test("a run whose status file cannot be read gets an error that names the file", async (t) => {
+  const io = sandbox(t);
+  const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
+  const run = store.create({ text: "damaged", cwd: "/tmp" });
+  writeFileSync(store.path(run.runId, "status.json"), "null\n");
+  for (const command of [["status", run.runId], ["show", run.runId], ["stop", run.runId], ["log", run.runId, "--follow"]]) {
+    io.output.stdout = "";
+    assert.equal(await main(command, io), 1, command.join(" "));
+    assert.equal(json(io).error.kind, "bridge", command.join(" "));
+    assert.match(json(io).error.message, /status\.json of run .* is not readable/, command.join(" "));
+  }
+});
+
+test("wait ends on a run marked finished that has no result", async (t) => {
+  const io = sandbox(t);
+  const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
+  const run = store.create({ text: "result lost", cwd: "/tmp" });
+  store.updateStatus(run.runId, { state: "completed", finishedAt: new Date().toISOString() });
+  // A process of its own: should `wait` hang here, the test must fail and not take the run with it.
+  const cli = fileURLToPath(new URL("../../src/cli.js", import.meta.url));
+  const waited = spawnSync(process.execPath, [cli, "wait", run.runId], { env: io.env, encoding: "utf8", timeout: 8000 });
+  assert.equal(waited.signal, null, "wait returned on its own");
+  assert.equal(waited.status, 1);
+  assert.match(JSON.parse(waited.stdout).error.message, /marked completed but has no result/);
 });

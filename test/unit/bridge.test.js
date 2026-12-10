@@ -683,6 +683,22 @@ test("hookWarnings: one entry for all the hooks that were left out, each with it
   const [cut] = hookWarnings(many);
   assert.match(cut, /ZCode did not run 9 hooks declared in this project \(r\): PreToolUse \(m0\); PreToolUse \(m1\); .* PreToolUse \(m7\); and 1 more\. The task went on without them\. /);
   assert.doesNotMatch(cut, /m8\)/);
+  // A reason that trust would not fix gets no advice to trust: the entry says it was ZCode's decision.
+  const notTrust = "That was ZCode's decision, for the reason in brackets; the bridge has no part in it.";
+  assert.deepEqual(
+    hookWarnings([{ key: "p", event: "PreToolUse", source: "/w/.zcode/config.json", reason: "workspace_hooks_blocked_by_policy", count: 2, matcher: "Bash" }]),
+    [
+      `ZCode did not run the PreToolUse (Bash) hook declared in /w/.zcode/config.json (workspace_hooks_blocked_by_policy). It was left out 2 times. The task went on without the hook. ${notTrust}`,
+    ],
+  );
+  // One such hook among the rest is enough: what the entry says then has to hold for all of them.
+  const [mixed] = hookWarnings([
+    { key: "a", event: "SessionStart", source: "/w/.zcode/config.json", reason: "workspace_hooks_pending_trust", count: 1 },
+    { key: "d", event: "Stop", source: "/w/.zcode/config.json", reason: "workspace_hooks_feature_disabled", count: 1 },
+  ]);
+  assert.match(mixed, /\(workspace_hooks_pending_trust, workspace_hooks_feature_disabled\): SessionStart from \/w\/\.zcode\/config\.json; Stop from \/w\/\.zcode\/config\.json\. The task went on without them\. /);
+  assert.ok(mixed.endsWith(notTrust), mixed);
+  assert.doesNotMatch(mixed, /zcode hooks trust/);
 });
 
 it("a reporting turn that fails ends the run as failed", { timeout: 10_000 }, async (t) => {

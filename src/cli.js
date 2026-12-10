@@ -339,17 +339,22 @@ async function commandWait(argv, ctx) {
   const store = storeFor(ctx.env);
   const runId = resolveRun(store, positionals[0]);
   if (!runId) return notFound(ctx, positionals[0]);
+  const deliver = (result) => {
+    ctx.emit(publicResult(result));
+    return result.exitCode ?? exitCodeForState(result.state);
+  };
   const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : 0;
   for (;;) {
     const result = store.readResult(runId);
-    if (result) {
-      ctx.emit(publicResult(result));
-      return result.exitCode ?? exitCodeForState(result.state);
-    }
+    if (result) return deliver(result);
     const status = statusOf(store, runId);
-    // The worker writes result.json before it marks the run finished, so this takes a record
-    // whose result was deleted or damaged. Without it `wait` had no end (measured 2026-12-11).
+    // The worker writes result.json before it marks the run finished, so a finished status
+    // without a result takes a deleted or damaged file; until 2026-12-11 `wait` had no end
+    // there. The status is read after the result, and the worker may finish between the two
+    // (two processes), so result.json is read once more before the run is called resultless.
     if (FINAL_STATES.includes(status.state)) {
+      const written = store.readResult(runId);
+      if (written) return deliver(written);
       const message = `Run ${runId} is marked ${status.state} but has no result: ${store.path(runId, "result.json")} is missing or not readable.`;
       const document = errorDocument(new Error(message), { kind: "bridge", runId });
       ctx.emit(document);

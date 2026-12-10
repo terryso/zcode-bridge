@@ -19,8 +19,8 @@
 
 - 运行记录默认保留 14 天，之后在下一条读写运行记录的命令（`run`、`start`、`wait`、`status`、`log`、`stop`、`list`、`show`）运行时清理（`ZCODE_BRIDGE_RETENTION_DAYS`，`0` 关闭）。
 - 目录权限为 `0700`，文件 `0600`。里面有 prompt、工具输入输出，可能包含代码里的敏感内容。
-- 后台进程异常退出（被 kill、机器重启）时，`wait` 会检测到并返回 `worker-lost`。agent 进程在管道断开后会自行终止正在执行的任务。认跑这次任务的进程，看的是它在 `ps` 里的命令行：`start` 启动的 worker，命令行里有 worker 文件和这次运行的 id；用 `run` 启动的任务，进程拿到 id 后给自己改名，名字里有 id。pid 被别的进程占用时不会认错，`stop` 也不向那个进程发信号。
-- 记录损坏时命令如实报错，退出码 1。`status.json` 读不出一个 JSON 对象时，`status`、`show`、`stop`、`wait` 和 `log --follow` 报错并指出这个文件。状态已是结束而 `result.json` 不在或读不出来时，`wait` 报错返回，不会一直等。
+- 后台进程异常退出（被 kill、机器重启）时，`wait` 会检测到并返回 `worker-lost`。agent 进程在管道断开后会自行终止正在执行的任务。认跑这次任务的进程，看的是它在 `ps` 里的命令行：`start` 启动的 worker，命令行以 worker 文件和这次运行的 id 结尾，不比对文件所在的目录，所以机器上另一份安装里的命令也认得这次运行（实测：把代码复制一份，用复制出来的那份的 `wait`、`status` 和 `stop` 看这份启动的任务）；用 `run` 启动的任务，进程拿到 id 后给自己改名，名字里有 id。pid 被别的进程占用时不会认错，`stop` 也不向那个进程发信号。
+- 记录损坏时命令如实报错，退出码 1。`status.json` 读不出一个 JSON 对象时（内容是 `null` 或是一个数组也算），`status`、`show`、`stop`、`wait` 和 `log --follow` 报错并指出这个文件。状态已是结束而 `result.json` 不在或读不出来时，`wait` 报错返回，`log --follow` 打印原因后以退出码 1 结束，都不会一直等。
 
 看一次运行：`status <runId>` 看状态和最近的进度，`log <runId>` 看纯文本进度，`show <runId>` 看结果和完整的对话记录。
 
@@ -70,7 +70,7 @@
 9. 成本：一轮简单任务约 3 到 8 万 token（绝大部分是缓存命中的系统提示），按你的 ZCode 套餐计费。会派子代理的任务贵得多：2026-12-10 那次 arena 运行约 3,968 万 token，其中子代理占 2,294 万，在结果的 `subagentUsage` 里。几个会话同时请求还会达到套餐限流，ZCode 自己重试，`warnings` 里有次数。
 10. 插件钩子可能在任务目录留下文件。例如已安装的 video-agent-kit 插件会在会话启动时于工作目录创建 `.video_agent/`。
 11. 桥接没法列出它自己解析不了的工作区 MCP 声明。桥接只认 `<cwd>/.zcode/config.json`、`<cwd>/zcode.json`、`.agents/mcp.json` 这几个文件。若 ZCode 还从别处读到了工作区声明，那条声明不会被带入，也不会出现在 `warnings` 里。`mcp status` 看到的是 ZCode 自己的完整视图。
-12. 只在 macOS 上验证过。ZCode 升级后协议可能变化，升级后先跑一次 `doctor` 和 `npm test`。
+12. 只在 macOS 上验证过。ZCode 升级后协议可能变化，升级后先跑一次 `doctor` 和 `npm test`。认进程靠 `/bin/ps`：这个文件不存在的系统上，运行还在进行时 `status`、`wait`、`stop`、`show` 和 `log --follow` 会报错（按源码，未实测）。
 13. 两个竞态已知未修，由形式化检验发现（编号 F5、F6，记录在 `.agents/skills/verify-lifecycle/coverage.json`，不随仓库发布），都已在真实代码上复现：
     - 后台进程刚启动、还没把 `pid` 写进 `status.json` 时执行 `stop`，`stop` 会报错退出而后台进程继续跑。经命令行调用很难落进这个窗口：实测 8 次 `start` 后立即 `stop`（两条命令合计约 1.2 秒），`stop` 都拿到了 `pid`。
     - `start` 把 `pid` 写回 `status.json` 时，后台进程可能已经写了自己的状态，这一写把它拉回 `starting`。后台进程那时已经跑完的话，状态就停在 `starting`：任务在 `list` 里一直显示启动中，也不会被清理。窗口只有一次文件读写的工夫，只能靠人为交错复现。

@@ -334,7 +334,7 @@ agent 的 shell 继承桥接进程的 `PATH`。调用方的环境很干净时（
 
 完整的 17 条和每条的实测范围见 [docs/troubleshooting.md](docs/troubleshooting.md)。最常碰到的几条：
 
-- 桥接发起的会话不会在桌面 app 运行期间出现在侧栏里。任务跑完后重启桌面 app，它出现在 `--cwd` 那个项目的列表里，可以在桌面 app 里接着提问（按源码，重启这一步未实测）。在那之前 `sessions` 能列出，`--session` 能续接。
+- 桥接发起的会话不会在桌面 app 运行期间出现在侧栏里。任务跑完后重启桌面 app，它出现在 `--cwd` 那个项目的列表里（实测重启后 15 秒内在），可以在桌面 app 里接着提问（在桌面 app 里发下一条消息这一步没有试过）。在那之前 `sessions` 能列出，`--session` 能续接。
 - 插件自带的 MCP server 不一定都连得上。官方插件向桌面 host 索取身份头的 server 用不了，依赖桌面加密凭据的 MCP OAuth server 无法认证。没被应答的请求列在 `hostRequestsNotServed` 里。
 - 账号模型只覆盖个人编程套餐。闲时套餐、高速卡、团队套餐、z.ai 账号没有覆盖。
 - 项目里声明的 hooks 不会运行（按源码，未实测）。Computer Use、内置浏览器控制这类由桌面 host 代为执行的能力不可用。不支持附件，把文件路径写进 prompt，agent 自己会读。

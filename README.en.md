@@ -334,7 +334,7 @@ The bridge mirrors these desktop app settings, so that a session it starts behav
 
 The complete list of 17, with what was measured for each, is in [docs/troubleshooting.md](docs/troubleshooting.md). The ones you meet most often:
 
-- A session the bridge started does not show in the desktop app's sidebar while the app keeps running. After the task, restart the desktop app: the session is then in the list of the project that `--cwd` named, and the conversation can go on there (from the source; the restart is not measured). Until then `sessions` lists it, and `--session` continues it.
+- A session the bridge started does not show in the desktop app's sidebar while the app keeps running. After the task, restart the desktop app: the session is then in the list of the project that `--cwd` named (measured once: within 15 s of the restart), and it opens with the bridge's turn (a message typed in the desktop app was not tried). Until then `sessions` lists it, and `--session` continues it.
 - Not every MCP server bundled with a plugin connects. A server of an official plugin that asks the desktop host for identity headers cannot be used, and an MCP OAuth server that depends on the desktop's encrypted credentials cannot authenticate. The requests that were not answered are listed in `hostRequestsNotServed`.
 - The account models cover the individual coding plan only. The off-peak plan, the speed card, team plans, and z.ai accounts are not covered.
 - Hooks declared in a project do not run (from the source, not measured). Abilities that the desktop host executes, such as Computer Use and the built-in browser control, are not available. Attachments are not supported. Put the file path in the prompt, and the agent reads it.

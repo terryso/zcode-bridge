@@ -482,3 +482,26 @@ test("show prints a tool output in full where run cuts it", { timeout: 10_000 },
   const call = json(io).transcript.find((entry) => entry.toolCalls?.length).toolCalls[0];
   assert.equal(call.output, "0123456789".repeat(600));
 });
+
+test("task text with an option in the middle is refused, not shortened", async (t) => {
+  const io = sandbox(t);
+  const ioWithEnv = { ...io, env: withoutProvider(io.env) };
+  const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
+  for (const command of ["run", "start"]) {
+    io.output.stdout = "";
+    assert.equal(await main([command, "fix", "the", "--quiet", "flag"], ioWithEnv), 2, command);
+    assert.match(json(io).error.message, /words on both sides of the option "--quiet"/);
+  }
+  assert.deepEqual(store.list(), []);
+
+  // Text after every option, before every option, or behind `--` is unambiguous and stays as it is.
+  const textOf = async (...args) => {
+    io.output.stdout = "";
+    await main(args, ioWithEnv);
+    return store.readRequest(json(io).runId).text;
+  };
+  assert.equal(await textOf("run", "fix", "the", "flag", "--quiet", "--cwd", io.root), "fix the flag");
+  assert.equal(await textOf("run", "--cwd", io.root, "fix", "the", "flag"), "fix the flag");
+  assert.equal(await textOf("run", "fix", "the", "--", "--quiet", "flag"), "fix the --quiet flag");
+  assert.equal(await textOf("run", "fix the --quiet flag"), "fix the --quiet flag");
+});

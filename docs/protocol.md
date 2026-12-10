@@ -120,6 +120,15 @@ stdio 上的 NDJSON，一行一个 JSON，只有 LF（`0x0a`）分帧。没有�
 
 `AskUserQuestion` 应答语义：`{action:"accept", content:{answers:{}}}` = "用户未回答，请使用最佳判断继续"（与产品 5 分钟自动继续等价）；`{action:"cancel"}` = 拒绝。ExitPlanMode：`{action:"accept", content:{answer:<反馈文本>}}` = 不批准并把文本作为反馈交给模型。
 
+**桌面 app 怎么把人的回答交给 agent（按源码，未实测；zai-org/ZCode@82a618d）。** 人点的按钮到不了 agent 那里，到的是 host。桌面 host 送回去的也不是一条消息，而是这个挂着的反向请求的应答。应答有两条路，agent 侧让它们竞速，先到的生效，晚到的是空操作：
+
+1. 用 RPC 应答回那个反向请求。旧客户端这样做，本桥接也这样做。
+2. 发一条前向命令 `resolveInteraction`，`payload` 是 `{interactionId: <requestId>, answer}`。4.2.0 的桌面端走这条，见 `packages/services/src/zcode-agent/zcodeTaskServiceAdapter.ts` 的 `respondPermission` 和 `respondElicitation`。权限请求的 `answer` 是 `{optionId}`；AskUserQuestion 和计划审批的 `answer` 是 `{action, content}`。
+
+两条路汇合在 `apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/interaction-registry.ts`（`raceClientRequestWithV4Interaction`）。权限应答按 `optionId` 回映（`interaction-broker.ts` 的 `v4AnswerToPermissionResponse`）：选项自带的 `response` 原样生效，`allowOnce` 是 `{decision:"allow", reason:"Approved once"}`，拒绝和认不出的 `optionId` 都落 deny。带持久规则的选项也走同一条回映，而桥接只应答批准当次和拒绝。
+
+AskUserQuestion 的 5 分钟自动继续也在这个登记表里。它默认开启（`askUserQuestionAutoResolutionEnabled`），只给会话队列里排头的那个提问计时。先静默 60 秒（`ASK_USER_QUESTION_HIDDEN_GRACE_MS`），到 300 秒（`ASK_USER_QUESTION_AUTO_RESOLUTION_MS`）由 agent 自己以 `{action:"accept", content:{answers:{}}}` 收口。所以 host 把一个提问挂着不答，最长 5 分钟 agent 会自己继续，每秒一次的重发不重置这个时限。权限请求和计划审批没有这个时限。
+
 ## 5. 事件（`session/event`）
 
 信封：`{type, seq, sessionId, turnId, eventId, timestamp, traceId, deliveryKind, payload}`。

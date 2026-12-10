@@ -42,6 +42,11 @@
 //                                         that failed tool part. "print a long tool output"
 //                                         makes one call that completes with 6000 characters
 //                                         of output, which `run` cuts and `show` must not.
+//                                         "skip a project hook" reports hook runs the way the
+//                                         real agent does: two project hooks that were not
+//                                         run because nobody trusted the declaration, a
+//                                         plugin's hook that ran, and a project hook that ran
+//                                         and blocked a tool call.
 //                                         Three prompts stand in for a slower agent: "hold the
 //                                         turn" leaves the turn open until session/stop,
 //                                         "crash mid-turn" exits after accepting the prompt,
@@ -72,7 +77,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 
 // What the real CLI answers to `zcode --version`, which `doctor` asks for.
 if (process.argv.includes("--version")) {
@@ -390,6 +395,69 @@ function longOutputToolCall({ sessionId, envelope, userMessageId }) {
   event(sessionId, "turn_1", "tool.updated", { kind: "batch", toolCallIds: [callId], successCount: 1, errorCount: 0 });
 }
 
+/**
+ * What the real agent reports about hooks of the workspace, once the prompt is accepted
+ * (measured on ZCode 4.2.0): one `session/event` of type `session.updated` per hook run. A
+ * project hook nobody has trusted is reported as blocked, with the reason code and no running
+ * time. "blocked" is also what a hook says that did run and stopped the tool call, and a
+ * plugin's hook that ran says "success"; neither is a hook that was left out.
+ */
+function reportProjectHooks(sessionId) {
+  const config = join(process.cwd(), ".zcode", "config.json");
+  const descriptor = (sourceKind, sourcePath, commandDisplay) => ({
+    clientVisible: true,
+    commandDisplay,
+    executionMode: "foreground",
+    executionType: "command",
+    sourceKind,
+    sourcePath,
+    timeoutMs: 60000,
+  });
+  const untrusted = (hookEventName, matcher) => ({
+    descriptor: descriptor("project", config, "/bin/sh -c 'echo ran'"),
+    hookEventName,
+    hookIndex: 0,
+    hookCount: 1,
+    hookInvocationId: "hooks_1",
+    hookRunId: `run_${hookEventName}`,
+    hookSource: `project.workspace-hook-0-${hookEventName}-0-0`,
+    matcher,
+    startedAt: Date.now(),
+    durationMs: 0,
+    errorCode: "workspace_hooks_pending_trust",
+    outcome: "blocked",
+    blockReason: "workspace_hooks_pending_trust",
+  });
+  const reported = (payload) => event(sessionId, "turn_1", "session.updated", payload);
+  reported(untrusted("SessionStart", "startup"));
+  // Reported once per tool call: three calls were about to run.
+  for (let call = 1; call <= 3; call += 1) reported(untrusted("PreToolUse", "Bash"));
+  reported({
+    descriptor: descriptor("plugin", "/plugins/example/hooks/hooks.json", "python3 env_check.py"),
+    hookEventName: "SessionStart",
+    hookIndex: 1,
+    hookCount: 2,
+    hookRunId: "run_plugin",
+    hookSource: "plugin.example",
+    startedAt: Date.now(),
+    durationMs: 12,
+    outcome: "success",
+  });
+  reported({
+    descriptor: descriptor("project", config, "node guard.mjs"),
+    hookEventName: "PreToolUse",
+    hookIndex: 1,
+    hookCount: 2,
+    hookRunId: "run_guard",
+    hookSource: "project.workspace-hook-0-PreToolUse-1-0",
+    matcher: "Write",
+    startedAt: Date.now(),
+    durationMs: 3,
+    outcome: "blocked",
+    blockReason: "No writes in this project.",
+  });
+}
+
 /** The agent starts a turn of its own to report the job, and ends it unless held. */
 async function startFollowUp(kind, sessionId) {
   activeTurnId = FOLLOW_UP.turnId;
@@ -575,6 +643,9 @@ const methods = {
     }
     if (content === "print a long tool output") {
       longOutputToolCall({ sessionId, envelope, userMessageId: `user_${inputId}` });
+    }
+    if (content === "skip a project hook") {
+      reportProjectHooks(sessionId);
     }
     if (content === "crash mid-turn") {
       reply(id, { sessionId, accepted: true });

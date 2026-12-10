@@ -15,6 +15,7 @@ import {
   changeMcpTrust,
   executeTask,
   fetchMcpStatus,
+  hookWarnings,
   mergeAttempts,
   quotaFailure,
   resumedFromPlan,
@@ -615,6 +616,65 @@ test("retryWarnings: one line per cause, counted by who made the request", () =>
     ],
   );
   assert.deepEqual(retryWarnings([]), []);
+});
+
+it("project hooks ZCode did not run are named in warnings; hooks that ran are not mistaken for them", { timeout: 10_000 }, async (t) => {
+  const box = sandbox(t, null);
+  const events = [];
+  const result = await run(box, { text: "skip a project hook" }, (type, data) => events.push([type, data]));
+  const config = join(box.repo, ".zcode", "config.json");
+
+  // The turn itself is a success: measured on ZCode 4.2.0, the exit code was 0 and nothing said so.
+  assert.equal(result.state, "completed");
+  assert.deepEqual(result.warnings, [
+    `ZCode did not run 2 hooks declared in this project (workspace_hooks_pending_trust): SessionStart (startup) from ${config}; PreToolUse (Bash) from ${config}, 3 times. ` +
+      "The task went on without them. ZCode runs a project's hooks only once their declaration is trusted: see ZCode's own \"zcode hooks trust\" command, then start a new session.",
+  ]);
+  // Said while it happens, once per hook and not once per tool call.
+  assert.deepEqual(
+    events.filter(([type]) => type === "warning").map(([, data]) => data.message),
+    [
+      `ZCode did not run the SessionStart (startup) hook declared in ${config} (workspace_hooks_pending_trust).`,
+      `ZCode did not run the PreToolUse (Bash) hook declared in ${config} (workspace_hooks_pending_trust).`,
+    ],
+  );
+  assert.equal("skippedHooks" in result, false, "the list itself is not part of the document, the warning is");
+});
+
+it("a hook skipped in a run that sent its prompt again counts the skips of both attempts", () => {
+  const skipped = (key, count) => ({ key, event: "UserPromptSubmit", source: "/w/.zcode/config.json", reason: "workspace_hooks_pending_trust", count });
+  assert.deepEqual(mergeAttempts([{ skippedHooks: [skipped("a", 1)] }, { skippedHooks: [skipped("a", 2), skipped("b", 1)] }]).skippedHooks, [
+    skipped("a", 3),
+    skipped("b", 1),
+  ]);
+});
+
+test("hookWarnings: one entry for all the hooks that were left out, each with its event and its file", () => {
+  const howTo = "ZCode runs a project's hooks only once their declaration is trusted: see ZCode's own \"zcode hooks trust\" command, then start a new session.";
+  assert.deepEqual(hookWarnings([]), []);
+  assert.deepEqual(
+    hookWarnings([{ key: "a", event: "SessionStart", source: "/w/.zcode/config.json", reason: "workspace_hooks_pending_trust", count: 1 }]),
+    [
+      `ZCode did not run the SessionStart hook declared in /w/.zcode/config.json (workspace_hooks_pending_trust). The task went on without the hook. ${howTo}`,
+    ],
+  );
+  // Several: every reason, every hook with its file, and how often it was left out.
+  assert.deepEqual(
+    hookWarnings([
+      { key: "a", event: "SessionStart", source: "/w/.zcode/config.json", reason: "workspace_hooks_pending_trust", count: 1 },
+      { key: "b", event: "PreToolUse", source: "/w/.zcode/config.json", reason: "workspace_hooks_pending_trust", count: 4, matcher: "Bash" },
+      { key: "c", event: "Stop", source: "/w/zcode.json", reason: "workspace_hooks_revoked", count: 1 },
+    ]),
+    [
+      `ZCode did not run 3 hooks declared in this project (workspace_hooks_pending_trust, workspace_hooks_revoked): SessionStart from /w/.zcode/config.json; ` +
+        `PreToolUse (Bash) from /w/.zcode/config.json, 4 times; Stop from /w/zcode.json. The task went on without them. ${howTo}`,
+    ],
+  );
+  // A long list is cut, and one without a file still names the event.
+  const many = Array.from({ length: 9 }, (_, index) => ({ key: `k${index}`, event: "PreToolUse", source: null, reason: "r", count: 1, matcher: `m${index}` }));
+  const [cut] = hookWarnings(many);
+  assert.match(cut, /ZCode did not run 9 hooks declared in this project \(r\): PreToolUse \(m0\); PreToolUse \(m1\); .* PreToolUse \(m7\); and 1 more\. The task went on without them\. /);
+  assert.doesNotMatch(cut, /m8\)/);
 });
 
 it("a reporting turn that fails ends the run as failed", { timeout: 10_000 }, async (t) => {

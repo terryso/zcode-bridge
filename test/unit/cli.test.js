@@ -505,3 +505,31 @@ test("task text with an option in the middle is refused, not shortened", async (
   assert.equal(await textOf("run", "fix", "the", "--", "--quiet", "flag"), "fix the --quiet flag");
   assert.equal(await textOf("run", "fix the --quiet flag"), "fix the --quiet flag");
 });
+
+test("the latest run is the one created last, also when two were created inside one second", async (t) => {
+  const io = sandbox(t);
+  const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
+  const record = (runId, createdAt) => {
+    mkdirSync(store.dir(runId), { recursive: true });
+    writeFileSync(
+      store.path(runId, "status.json"),
+      JSON.stringify({ runId, state: "completed", pid: null, sessionId: null, cwd: "/tmp", mode: null, promptPreview: runId, createdAt, updatedAt: createdAt, finishedAt: createdAt }),
+    );
+    writeFileSync(store.path(runId, "result.json"), JSON.stringify({ runId, state: "completed", ok: true, exitCode: 0 }));
+  };
+  // Inside one second the ids sort at random: here the first one created sorts last.
+  record("20261211-010000-ffffff", "2026-12-11T01:00:00.100Z");
+  record("20261211-010000-000001", "2026-12-11T01:00:00.900Z");
+  record("20261211-005959-ffffff", "2026-12-11T00:59:59.900Z");
+  await main(["list"], io);
+  assert.deepEqual(
+    json(io).runs.map((run) => run.runId),
+    ["20261211-010000-000001", "20261211-010000-ffffff", "20261211-005959-ffffff"],
+  );
+  // `log` prints plain text, so it is left out; it resolves the run the same way.
+  for (const command of ["status", "show", "wait"]) {
+    io.output.stdout = "";
+    await main([command], io);
+    assert.equal(json(io).runId, "20261211-010000-000001", command);
+  }
+});

@@ -783,6 +783,19 @@ test("wait ends on a run marked finished that has no result", async (t) => {
   assert.match(JSON.parse(waited.stdout).error.message, /marked completed but has no result/);
 });
 
+test("log --follow ends on a run marked finished that has no result", { timeout: 20_000 }, async (t) => {
+  const io = sandbox(t);
+  const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
+  const run = store.create({ text: "result lost", cwd: "/tmp" });
+  store.updateStatus(run.runId, { state: "completed", finishedAt: new Date().toISOString() });
+  // In a process of its own, as above: a follower that never ends must fail, not hang.
+  const cli = fileURLToPath(new URL("../../src/cli.js", import.meta.url));
+  const followed = spawnSync(process.execPath, [cli, "log", run.runId, "--follow"], { env: io.env, encoding: "utf8", timeout: 8000 });
+  assert.equal(followed.signal, null, "log --follow returned on its own");
+  assert.equal(followed.status, 1);
+  assert.match(followed.stdout, /marked completed but has no result/);
+});
+
 test("a status file that is a JSON array is an error for every command that reads it", { timeout: 30_000 }, async (t) => {
   const io = sandbox(t);
   const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
@@ -916,4 +929,5 @@ test("log --follow ends quietly when the worker wrote the result during the chec
   assert.equal(await main(["log", run.runId, "--follow"], io), 0);
   assert.equal(fired(), true, "the worker finished between the read and the probe");
   assert.doesNotMatch(io.output.stdout, /exited without writing a result/);
+  assert.doesNotMatch(io.output.stdout, /marked completed but has no result/);
 });

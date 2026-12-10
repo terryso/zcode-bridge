@@ -500,8 +500,30 @@ server 在会话启动后才开始连接，模型的初始工具列表里没有�
 
 ## 8. 会话存在哪里
 
-- 会话内容在共享会话库 `~/.zcode/cli/db/db.sqlite`（`session`、`message`、`part`、`session_entry` …）。桥接发起的会话在这里，所以能跨进程续接。
-- 桌面 app 左侧栏来自另一个索引 `~/.zcode/v2/tasks-index.sqlite`（`tasks` 表），由桌面 host 维护。实测桥接发起的会话**不在**这个索引里，所以不会实时出现在侧栏。
+- 会话内容在共享会话库 `~/.zcode/cli/db/db.sqlite`（`session`、`message`、`part`、`session_entry` …）。桥接发起的会话在这里，所以能跨进程续接。桥接建的会话行和桌面 app 自己建的形状相同：实测（4.2.0）两者的 `task_type` 都是 `interactive`，`workspace_id` 为空，`directory` 是工作目录的绝对路径。
+- 桌面 app 左侧栏来自另一个索引 `~/.zcode/v2/tasks-index.sqlite`（`tasks` 表），由桌面 host 维护。
+
+### 桌面 app 的会话列表是怎么来的
+
+按源码（4.2.0，2026-12-11 读）。实测的部分单独标出。
+
+- 桌面 host 为每个项目向它自己的 agent 进程订阅 `v4/conversation/subscribe`，topic 是 `sessions-index/<项目路径>`，把收到的会话摘要写进 `tasks-index.sqlite`。收到一条摘要就写一行，没有别的筛选（`packages/services/src/zcode-agent/zcodeTaskIndexSyncer.ts`；落库在 `task-facts/index.ts` 的 `ingest` 和 `session/taskIndexRepo.ts` 的 `applyCliFacts`）。
+- agent 进程为一个项目建这份列表时读一次共享会话库：`listSessions({ directory, limit: 200, taskTypes: ["interactive", "fork", "workflow_parent"] })`，也就是那个目录下最近更新的 200 个会话。之后它只跟进自己进程里的会话，别的进程写进共享会话库的会话不会再进来（`apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts` 的 `ensureIndexPublisherExclusive`，读库在 `zcode-protocol/v4-bridge.ts` 的 `loadStoredSessionSummaries`）。
+- 桌面 host 在那个项目的 agent 进程重启后重新订阅（`zcodeTaskIndexSyncer.ts` 的 `resubscribeWorkspaceAfterRuntimeRestart`），新的 agent 进程会把共享会话库再读一遍。进程重启发生在桌面 app 启动时，也在"重载会话"之后（`packages/ui/src/app-shell/useWorkspaceSessionReload.ts`，它调用 `restartWorkspaceProcess`；这一项在界面上的位置没有核对，那个项目里有任务在运行时它不可用）。
+
+所以桥接发起的会话不会在桌面 app 运行期间实时出现，在桌面 app 为那个项目重新建立列表之后才出现。`--cwd` 是桌面 app 里没有打开的目录时不会出现。想在桌面 app 里接着提问，就照这个条件做。
+
+实测（2026-12-11，4.2.0）：用桥接的只读启动代码（`src/bridge.js` 的 `startAgent`，不带账号模型，不调模型）起一个 agent 进程，发一条请求：
+
+```json
+{"id":1,"method":"v4/conversation/subscribe","params":{"topic":"sessions-index/<项目路径>","connectionId":"<任意字符串>","clientMode":"desktop-continuous"}}
+```
+
+应答是 `{"ack":{"subscriptionId":"…","mode":"snapshot","logEpoch":"…"}}`，随后一帧通知 `v4/conversation/frame`，`params.frame.payload.snapshot.sessions` 是该项目在共享会话库里的会话。桥接发起的会话都在里面：一个临时目录下共 11 个会话，能用运行记录认出的 6 个桥接会话全在；这个仓库的目录下共 3 个，桥接发起的那一个排在两个桌面会话之间。
+
+没有测过的是桌面 app 重启或"重载会话"之后侧栏里是否真的出现。当时那台机器上的桌面进程从 2026-12-08 10:34 起一直在运行，早于所有桥接会话，而测它要重启桌面 app。同一次检查里，桌面 app 的索引里没有任何桥接会话；在这个仓库目录下跑的那一个，跑完后 12 分钟内反复查过（先每 10 秒一次），一直没有。
+
+早先记在这里的说法是"实测桥接发起的会话不在索引里，所以不会实时出现在侧栏"。那次实测用的会话都在桌面 app 没有打开过的临时目录里，测到的只是"桌面 app 没有打开的目录，它的会话不会出现"。
 
 ## 9. 源码位置索引
 
@@ -537,4 +559,7 @@ server 在会话启动后才开始连接，模型的初始工具列表里没有�
 | 哪些字段算登录了 BigModel | `packages/services/src/oauth/repo/oauthCredentialRepo.ts`（`materialFromSnapshot`、`tokenSetFromSnapshot`、`parseStoredUserProfile`） |
 | 换项目令牌的三次请求 | `packages/shared/src/project-access-token-client.ts`、`project-access-token.ts` |
 | 后台任务完成即排队通知 | `apps/zcode-cli/packages/core/src/subagent/runner.ts`（`enqueueBackgroundNotification`） |
+| 桌面侧栏列表的订阅与落库 | `packages/services/src/zcode-agent/zcodeTaskIndexSyncer.ts`、`packages/services/src/task-facts/index.ts`、`packages/services/src/session/taskIndexRepo.ts` |
+| agent 进程为一个项目建立列表时读共享会话库 | `apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts`（`ensureIndexPublisherExclusive`）、`zcode-protocol/v4-bridge.ts`（`loadStoredSessionSummaries`） |
+| "重载会话"让一个项目的 agent 进程重启 | `packages/ui/src/app-shell/useWorkspaceSessionReload.ts` |
 | 官方文档 | `docs/zcode-protocol.md`、`docs/i18n/agent-reply-language.md`、`docs/ask-user-question-auto-resolution.md` |

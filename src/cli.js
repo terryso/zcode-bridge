@@ -67,6 +67,8 @@ Usage:
   zcode-bridge doctor [--no-probe]           Check that ZCode can be launched
 
 Task text: pass it as arguments, or with --file <path>, or "-" to read stdin.
+  Words on both sides of an option are refused (run fix the --quiet flag): the task
+  would come out shorter. Quote the text as one argument, or put the options first.
 
 Options for run / start:
   --cwd <dir>              Workspace for the task (default: current directory)

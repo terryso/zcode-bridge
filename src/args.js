@@ -8,6 +8,10 @@ export function parseArgs(argv, { valueOptions = {}, flagOptions = {}, command =
   const options = {};
   const positionals = [];
   const seen = new Set();
+  // An option with a positional before it and another after it: `run fix the --quiet flag`.
+  // Parsing cannot tell whether the words around it were meant as text.
+  let optionAfterText = null;
+  let straddling = null;
 
   const fail = (message) => {
     throw new BridgeError(message, { kind: "usage" });
@@ -38,11 +42,13 @@ export function parseArgs(argv, { valueOptions = {}, flagOptions = {}, command =
         fail(`Unknown option "${name}" for ${command}.`);
       }
       seen.add(name);
+      optionAfterText ??= positionals.length ? name : null;
       continue;
     }
     positionals.push(token);
+    straddling ??= optionAfterText;
   }
-  return { options, positionals, seen };
+  return { options, positionals, seen, straddling };
 }
 
 const VALUE_OPTIONS = {
@@ -72,7 +78,16 @@ const FLAG_OPTIONS = {
 
 /** Parses the options shared by `run` and `start`. */
 export function parseTaskArgs(argv, command) {
-  const { options, positionals, seen } = parseArgs(argv, { valueOptions: VALUE_OPTIONS, flagOptions: FLAG_OPTIONS, command });
+  const { options, positionals, seen, straddling } = parseArgs(argv, { valueOptions: VALUE_OPTIONS, flagOptions: FLAG_OPTIONS, command });
+  if (straddling) {
+    // Left alone, the option would be taken as an option and the words around it as a shorter
+    // task: `run fix the --quiet flag` ran "fix the flag" and exited 0 (measured 2026-12-11).
+    throw new BridgeError(
+      `The task text has words on both sides of the option "${straddling}", so it is unclear whether they are text or options. `
+        + `Pass the text as one quoted argument, with --file <path>, or with "-"; or put the options before the text.`,
+      { kind: "usage" },
+    );
+  }
   if (options.file && positionals.length) {
     throw new BridgeError(`Pass the task either as text or with --file, not both.`, { kind: "usage" });
   }

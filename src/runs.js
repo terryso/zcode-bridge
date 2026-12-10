@@ -203,7 +203,8 @@ export class RunStore {
     });
   }
 
-  /** Newest first. */
+  /** Newest first, by creation time. A run id has the time to the second and then random bits,
+   *  so two runs started inside one second sort at random by id. */
   list() {
     let names;
     try {
@@ -213,8 +214,6 @@ export class RunStore {
     }
     return names
       .filter((name) => this.exists(name))
-      .sort()
-      .reverse()
       .map((runId) => {
         const status = this.readStatus(runId) ?? {};
         const request = this.readRequest(runId) ?? {};
@@ -229,7 +228,12 @@ export class RunStore {
           finishedAt: status.finishedAt ?? null,
           hasResult: Boolean(this.readResult(runId)),
         };
-      });
+      })
+      .sort(
+        (a, b) =>
+          (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0) ||
+          (a.runId < b.runId ? 1 : a.runId > b.runId ? -1 : 0),
+      );
   }
 
   latest({ state } = {}) {

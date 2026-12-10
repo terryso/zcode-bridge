@@ -406,3 +406,26 @@ test("run reports an agent that exits mid-turn as a failed run: a document on st
   assert.match(document.error.message, /exited before the turn ended.*exited with code 3/s);
   assert.equal(new RunStore({ home: io.env.ZCODE_BRIDGE_HOME }).readStatus(document.runId).state, "failed");
 });
+
+test("show prints a tool output in full where run cuts it", { timeout: 10_000 }, async (t) => {
+  const io = sandbox(t);
+  const v2 = join(io.root, "zcode-home", ".zcode", "v2");
+  mkdirSync(v2, { recursive: true });
+  writeFileSync(join(v2, "zcode-builtin.json"), "{}\n");
+  writeFileSync(join(v2, "provider_config.json"), "{}\n");
+  const env = {
+    ...io.env,
+    ZCODE_CLI_ENTRY: FAKE_AGENT,
+    ZCODE_DATA_BASE_DIR: join(io.root, "zcode-home"),
+    ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: join(v2, "zcode-builtin.json"),
+    ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: join(v2, "provider_config.json"),
+  };
+  assert.equal(await main(["run", "print a long tool output", "--cwd", io.root, "--quiet", "--compact"], { ...io, env }), 0);
+  const { runId, toolCalls } = json(io);
+  assert.match(toolCalls[0].output, /\[truncated \d+ chars/);
+
+  io.output.stdout = "";
+  assert.equal(await main(["show", runId, "--compact"], io), 0);
+  const call = json(io).transcript.find((entry) => entry.toolCalls?.length).toolCalls[0];
+  assert.equal(call.output, "0123456789".repeat(600));
+});

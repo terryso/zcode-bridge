@@ -39,7 +39,9 @@
 //                                         "fail a tool call" makes one call that ends with
 //                                         tool.updated kind "error", like an Agent call whose
 //                                         subagent cannot start; session/messages then holds
-//                                         that failed tool part.
+//                                         that failed tool part. "print a long tool output"
+//                                         makes one call that completes with 6000 characters
+//                                         of output, which `run` cuts and `show` must not.
 //                                         Three prompts stand in for a slower agent: "hold the
 //                                         turn" leaves the turn open until session/stop,
 //                                         "crash mid-turn" exits after accepting the prompt,
@@ -372,6 +374,22 @@ function failingToolCall({ sessionId, envelope, userMessageId }) {
   event(sessionId, "turn_1", "tool.updated", { kind: "batch", toolCallIds: [callId], successCount: 0, errorCount: 1 });
 }
 
+// Longer than the 4000 characters `run` cuts tool outputs at, so a test can tell `show` apart.
+const LONG_OUTPUT_CHARS = 6000;
+let longCall = null;
+function longOutputToolCall({ sessionId, envelope, userMessageId }) {
+  const callId = "call_long";
+  const startedAt = Date.now() - 3;
+  const input = { command: "cat big.txt" };
+  const output = "0123456789".repeat(LONG_OUTPUT_CHARS / 10);
+  longCall = { userMessageId, callId, input, startedAt, output };
+  envelope("model.streaming", { kind: "tool_call", toolCallId: callId, toolName: "Bash", input });
+  event(sessionId, "turn_1", "tool.updated", { toolCallId: callId, toolName: "Bash", kind: "scheduled", inputOmitted: true, inputRef: "model_stream" });
+  event(sessionId, "turn_1", "tool.updated", { toolCallId: callId, toolName: "Bash", kind: "started", startedAt });
+  event(sessionId, "turn_1", "tool.updated", { toolCallId: callId, kind: "completed", startedAt, completedAt: startedAt + 3 });
+  event(sessionId, "turn_1", "tool.updated", { kind: "batch", toolCallIds: [callId], successCount: 1, errorCount: 0 });
+}
+
 /** The agent starts a turn of its own to report the job, and ends it unless held. */
 async function startFollowUp(kind, sessionId) {
   activeTurnId = FOLLOW_UP.turnId;
@@ -555,6 +573,9 @@ const methods = {
     if (content === "fail a tool call") {
       failingToolCall({ sessionId, envelope, userMessageId: `user_${inputId}` });
     }
+    if (content === "print a long tool output") {
+      longOutputToolCall({ sessionId, envelope, userMessageId: `user_${inputId}` });
+    }
     if (content === "crash mid-turn") {
       reply(id, { sessionId, accepted: true });
       await sleep(20); // the host must have accepted the turn before the agent goes away
@@ -628,23 +649,24 @@ const methods = {
       persist(); // "session/messages" is in memory.order already: a test can see the read is out
       await sleep(400);
     }
-    if (!failedCall) return { messages: [] };
+    const call = failedCall ?? longCall;
+    if (!call) return { messages: [] };
     return {
       messages: [
-        { info: { role: "user", messageId: failedCall.userMessageId, semantics: { origin: "real_user" } }, parts: [{ type: "text", text: "fail a tool call" }] },
+        { info: { role: "user", messageId: call.userMessageId, semantics: { origin: "real_user" } }, parts: [{ type: "text", text: failedCall ? "fail a tool call" : "print a long tool output" }] },
         {
-          info: { role: "assistant", parentMessageId: failedCall.userMessageId },
+          info: { role: "assistant", parentMessageId: call.userMessageId },
           parts: [
             {
               type: "tool",
-              callId: failedCall.callId,
-              tool: "Agent",
+              callId: call.callId,
+              tool: failedCall ? "Agent" : "Bash",
               state: {
-                input: failedCall.input,
-                status: "error",
-                error: failedCall.message,
-                startedAt: failedCall.startedAt,
-                completedAt: failedCall.startedAt + 3,
+                input: call.input,
+                status: failedCall ? "error" : "completed",
+                ...(failedCall ? { error: failedCall.message } : { output: longCall.output }),
+                startedAt: call.startedAt,
+                completedAt: call.startedAt + 3,
                 metadata: {},
               },
             },

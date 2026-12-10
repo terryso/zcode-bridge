@@ -501,8 +501,10 @@ export async function executeTask(request, { env = process.env, home, onEvent = 
     effectiveMode,
     model: session.model,
     // Whole-session transcript up to the end of this run. Kept in result.json and shown by
-    // `zcode-bridge show`; stripped from `run` / `wait` stdout to keep those readable.
-    transcript: transcriptFromMessages(messages, { cwd: validated.cwd }),
+    // `zcode-bridge show`; stripped from `run` / `wait` stdout to keep those readable. Tool
+    // outputs are not cut here: `show` is where the README sends whoever needs what `toolCalls[]`
+    // left out.
+    transcript: transcriptFromMessages(messages, { cwd: validated.cwd, maxOutputChars: Infinity }),
     permissions: started.record.permissions,
     questions: started.record.questions,
     // Things that did not stop the task but explain it: servers the bridge could not pass,

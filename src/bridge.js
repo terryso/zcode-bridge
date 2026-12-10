@@ -592,7 +592,11 @@ const HOOK_TRUST_HINT =
  */
 export function hookWarnings(skipped = []) {
   if (skipped.length === 0) return [];
-  if (skipped.length === 1) return [`${skippedHookNotice(skipped[0])} The task went on without the hook. ${HOOK_TRUST_HINT}`];
+  const [only] = skipped;
+  if (skipped.length === 1) {
+    const times = only.count > 1 ? ` It was left out ${only.count} times.` : "";
+    return [`${skippedHookNotice(only)}${times} The task went on without the hook. ${HOOK_TRUST_HINT}`];
+  }
   const reasons = [...new Set(skipped.map((hook) => hook.reason).filter(Boolean))];
   const listed = skipped
     .slice(0, LISTED_HOOKS)

@@ -231,9 +231,10 @@ export class RunStore {
     } catch {
       return [];
     }
-    // Not everything in the directory is a run: macOS leaves a .DS_Store wherever a Finder window was opened.
+    // Not everything in the directory is a run, macOS leaves a .DS_Store wherever a Finder window
+    // was opened; exists() says false of such a name without building a path.
     return names
-      .filter((name) => isRunId(name) && this.exists(name))
+      .filter((name) => this.exists(name))
       .map((runId) => {
         const status = this.readStatus(runId) ?? {};
         const request = this.readRequest(runId) ?? {};

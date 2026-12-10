@@ -160,10 +160,12 @@ function resolveRun(store, runId) {
 
 function notFound(ctx, runId) {
   // An id of another shape never reaches a record (RunStore refuses to make a path of it), so it
-  // is a run that was not found, and the answer says what a run id looks like.
-  const shape = runId && !isRunId(runId) ? ". A run id looks like 20261208-231500-a1b2c3; zcode-bridge list shows them" : "";
+  // is a run that was not found, and the answer says what a run id looks like. "" is an id too:
+  // only a command that was given none speaks of an empty registry.
+  const given = runId !== undefined;
+  const shape = given && !isRunId(runId) ? ". A run id looks like 20261208-231500-a1b2c3; zcode-bridge list shows them" : "";
   const document = errorDocument(
-    new Error(`Run not found${runId ? `: ${runId}` : " (there are no runs yet)"}${shape}.`),
+    new Error(`Run not found${given ? `: ${runId}` : " (there are no runs yet)"}${shape}.`),
     { kind: "run-not-found" },
   );
   ctx.emit(document);

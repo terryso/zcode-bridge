@@ -495,15 +495,22 @@ test("task text with an option in the middle is refused, not shortened", async (
   assert.deepEqual(store.list(), []);
 
   // Text after every option, before every option, or behind `--` is unambiguous and stays as it is.
-  const textOf = async (...args) => {
+  const requestOf = async (...args) => {
     io.output.stdout = "";
     await main(args, ioWithEnv);
-    return store.readRequest(json(io).runId).text;
+    return store.readRequest(json(io).runId);
   };
+  const textOf = async (...args) => (await requestOf(...args)).text;
   assert.equal(await textOf("run", "fix", "the", "flag", "--quiet", "--cwd", io.root), "fix the flag");
   assert.equal(await textOf("run", "--cwd", io.root, "fix", "the", "flag"), "fix the flag");
   assert.equal(await textOf("run", "fix", "the", "--", "--quiet", "flag"), "fix the --quiet flag");
   assert.equal(await textOf("run", "fix the --quiet flag"), "fix the --quiet flag");
+
+  // Not refused: `run fix the --cwd <dir>` has the same shape, so an option with a value takes the
+  // word after it. The README says so and says to quote such a text.
+  const swallowed = await requestOf("run", "fix", "the", "--reply-language", "handling");
+  assert.equal(swallowed.text, "fix the");
+  assert.equal(swallowed.replyLanguage, "handling");
 });
 
 test("the latest run is the one created last, also when two were created inside one second", async (t) => {

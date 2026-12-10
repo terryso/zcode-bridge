@@ -148,7 +148,7 @@ zcode-bridge run - --cwd ~/code/my-repo <<'EOF'
 EOF
 ```
 
-任务文本不加引号、中间又夹着选项时，命令拒绝执行。例如 `run fix the --quiet flag`：分不清那些词是文本还是选项，悄悄删短又会跑出另一个任务。把文本作为一个带引号的参数，用 `--file`，或者把选项放在文本前面。
+任务文本不加引号、中间夹着选项时，结果取决于选项带不带值。带值的选项把它后面那个词当成自己的值：实测 `run fix the --reply-language handling` 跑的任务是"fix the"，回复语言是"handling"，退出码 0。不带值的选项后面还有词时（`run fix the --quiet flag`），命令拒绝执行，因为分不清那些词是文本还是选项，悄悄删短又会跑出另一个任务。文本里有 `--` 开头的词时，把它作为一个带引号的参数，用 `--file`，或者把选项放在文本前面。
 
 ### 退出码
 
@@ -356,7 +356,7 @@ agent 的 shell 继承桥接进程的 `PATH`。调用方的环境很干净时（
 | 退出码 0、`ok: true`，但 agent 说有一步没做 | 那一步被 `--permission-policy deny` 拒绝了。`warnings` 和 `permissions[]` 里写着是哪一条 |
 | 子代理启动失败，`Account connection unavailable` | 会话里没有 `account:` 模型。`doctor` 看 `provider.accountModels`，原因在 `warnings` 里 |
 | 退出码 4，`response` 却是一份完整的回答 | 主 agent 已经做完，只是一个没停掉的后台任务让运行迟迟不结束。这份回答可以用，下次带 `--timeout 14400` |
-| 退出码 2，`has words on both sides of the option` | 任务文本不加引号时中间夹了选项，命令拒绝执行。把文本作为一个带引号的参数，用 `--file`，或者把选项放在文本前面 |
+| 退出码 2，`has words on both sides of the option` | 任务文本不加引号，一个不带值的选项后面还有词，命令拒绝执行。把文本作为一个带引号的参数，用 `--file`，或者把选项放在文本前面 |
 | `warnings` 里说个人账号用不了，改用了 API 密钥 | 原因在括号里，常见的是没人在钥匙串弹窗上点"允许"。任务已在 API 密钥上完成 |
 | `warnings` 里有一条 `rate-limited` | 套餐限流，ZCode 已自己重试。不影响结果，只是慢了 |
 

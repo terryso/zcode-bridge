@@ -148,7 +148,7 @@ fix each one, then run npm test and report the result.
 EOF
 ```
 
-When the task text is not quoted and has an option in the middle, the command refuses it. In `run fix the --quiet flag` it cannot tell whether those words are text or options, and shortening the text without a word would run a different task. Pass the text as one quoted argument, use `--file`, or put the options before the text.
+When the task text is not quoted and has an option in the middle, what happens depends on the option. An option with a value takes the word after it as that value: measured, `run fix the --reply-language handling` ran the task "fix the" with the reply language set to "handling", exit code 0. When words follow an option that takes no value (`run fix the --quiet flag`), the command refuses to run: it cannot tell whether those words are text or options, and shortening the text without a word would run a different task. When the text has a word that starts with `--`, pass the text as one quoted argument, use `--file`, or put the options before the text.
 
 ### Exit codes
 
@@ -356,7 +356,7 @@ The complete list of 17, with what was measured for each, is in [docs/troublesho
 | Exit code 0 and `ok: true`, but the agent says one step was not done | `--permission-policy deny` refused that step. `warnings` and `permissions[]` say which one |
 | A subagent cannot start, `Account connection unavailable` | The session has no `account:` model. `doctor` shows `provider.accountModels`, and the reason is in `warnings` |
 | Exit code 4, and `response` is a complete answer | The main agent was done, and only a background task that did not stop kept the run open. You can use the answer. Pass `--timeout 14400` next time |
-| Exit code 2, `has words on both sides of the option` | The task text was not quoted and had an option in the middle, so the command refused it. Pass the text as one quoted argument, use `--file`, or put the options before the text |
+| Exit code 2, `has words on both sides of the option` | The task text was not quoted, and words followed an option that takes no value, so the command refused it. Pass the text as one quoted argument, use `--file`, or put the options before the text |
 | `warnings` says the personal account could not be used and the run went on with the API key | The reason is in the brackets. A common one is that nobody clicked "Allow" on the Keychain dialog. The task completed on the API key |
 | A `rate-limited` entry in `warnings` | The plan's rate limit. ZCode retried by itself. The result is not affected, the run only took longer |
 

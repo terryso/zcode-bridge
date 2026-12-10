@@ -783,6 +783,23 @@ test("wait ends on a run marked finished that has no result", async (t) => {
   assert.match(JSON.parse(waited.stdout).error.message, /marked completed but has no result/);
 });
 
+test("a status file that is a JSON array is an error for every command that reads it", { timeout: 30_000 }, async (t) => {
+  const io = sandbox(t);
+  const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
+  const run = store.create({ text: "damaged", cwd: "/tmp" });
+  // An array is a JSON value and not an object with a state and a pid, as far as every command is concerned.
+  writeFileSync(store.path(run.runId, "status.json"), "[]\n");
+  // Each in a process of its own: should a command wait forever, the test fails and does not hang.
+  const cli = fileURLToPath(new URL("../../src/cli.js", import.meta.url));
+  for (const command of [["status", run.runId], ["show", run.runId], ["stop", run.runId], ["wait", run.runId], ["log", run.runId, "--follow"]]) {
+    const done = spawnSync(process.execPath, [cli, ...command], { env: io.env, encoding: "utf8", timeout: 8000 });
+    assert.equal(done.signal, null, `${command.join(" ")} returned on its own`);
+    assert.equal(done.status, 1, command.join(" "));
+    assert.equal(JSON.parse(done.stdout).error.kind, "bridge", command.join(" "));
+    assert.match(JSON.parse(done.stdout).error.message, /status\.json of run .* is not readable/, command.join(" "));
+  }
+});
+
 test("wait reads the result again before it calls a finished run resultless", async (t) => {
   const io = sandbox(t);
   const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });

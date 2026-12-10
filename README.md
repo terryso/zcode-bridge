@@ -108,7 +108,7 @@ zcode-bridge run "给刚才的改动补一个单元测试" --cwd ~/code/my-repo 
 | `wait [runId] [--timeout S]` | 等后台任务结束并打印结果。省略 runId 表示最近一次 |
 | `status [runId]` | 当前状态和最近的进度。已结束的运行附带结果 |
 | `log [runId] [--follow] [--tail N]` | 以纯文本看进度。`--follow` 持续跟随 |
-| `stop [runId]` | 中止任务，agent 以"已取消"收尾。任务在 `stop` 到达前已经结束的话，`stop` 直接打印任务自己的结果，不会把结果改成"已中止" |
+| `stop [runId]` | 中止任务，agent 以"已取消"收尾。任务在 `stop` 到达前已经结束的话，`stop` 直接打印任务自己的结果，不会把结果改成"已中止"。后台进程已经不在时，`stop` 不向任何进程发信号，即使它的 pid 已被别的进程占用 |
 | `list [--limit N]` | 最近的运行记录，新的在前 |
 | `show [runId]` | 结果和完整的对话记录，含每一步工具调用的输入输出 |
 | `sessions [--cwd DIR] [--limit N]` | ZCode 里已有的会话，用来找 `--session` 的 id |
@@ -128,7 +128,7 @@ zcode-bridge run "给刚才的改动补一个单元测试" --cwd ~/code/my-repo 
 | `--thought-level <lvl>` | 思考深度，取模型支持的档位。没传 `--model`，或者 `--model` 没带 `$档位` 时生效。两处都写了档位时以 `$档位` 为准 |
 | `--permission-policy <allow\|deny>` | 需要授权的模式下如何应答。默认 `allow` |
 | `--timeout <sec>` | 超时后中止任务。`0` 表示不限，这是默认值 |
-| `--mcp-config <file>` | 额外的 MCP server，格式是 `{"mcpServers": {...}}`，按用户级对待 |
+| `--mcp-config <file>` | 额外的 MCP server，格式是 `{"mcpServers": {...}}`，按用户级对待。相对路径按执行命令时所在的目录算 |
 | `--no-user-mcp`、`--no-workspace-mcp` | 不带入用户级的 MCP server，或者不带入工作区级的 MCP server |
 | `--no-account-models` | 不把 `account:<套餐>/<模型>` 这组模型交给会话。默认开启。关掉后，`.zcode/agents/*.md` 里 `model` 写成 `account:` 的角色启动不了 |
 | `--credential <which>` | `account:` 模型的请求消耗哪份额度。`auto` 是默认值，先用个人账号，用不了或额度用完就换 API 密钥。`login` 只用个人账号，`api-key` 只用 API 密钥 |
@@ -148,13 +148,15 @@ zcode-bridge run - --cwd ~/code/my-repo <<'EOF'
 EOF
 ```
 
+任务文本不加引号、中间又夹着选项时，命令拒绝执行。例如 `run fix the --quiet flag`：分不清那些词是文本还是选项，悄悄删短又会跑出另一个任务。把文本作为一个带引号的参数，用 `--file`，或者把选项放在文本前面。
+
 ### 退出码
 
 | 码 | 含义 | 怎么处理 |
 |---|---|---|
 | `0` | 任务成功，`state: "completed"` | 读 `response`。agent 说"工具不存在"或"做不到"时退出码也是 0，某一步被策略拒绝时也是 0，这时看 `warnings` |
 | `1` | 任务失败，原因是 agent 报错、会话无法续接、后台进程异常退出，或者 agent 进程在任务中途退出 | 读 `error`。可以用 `--session` 追问，或者换新会话重试 |
-| `2` | 用法错误，出在参数、目录或任务文本上 | 读 `error.message`，改命令。不会启动 ZCode |
+| `2` | 用法错误，出在参数、目录或任务文本上 | 读 `error.message`，改命令。`run` 和 `start` 都在启动前检查：不会启动 ZCode，也不留下运行记录 |
 | `3` | 环境问题，找不到 ZCode 或模型配置 | 跑 `doctor` |
 | `4` | 超时后被中止，`state: "timeout"` | 先读 `response`，它可能已经是一份完整的回答。再加大 `--timeout`，或者改用 `start` + `wait` |
 | `5` | 被手动中止，`state: "stopped"` | 无 |
@@ -354,6 +356,7 @@ agent 的 shell 继承桥接进程的 `PATH`。调用方的环境很干净时（
 | 退出码 0、`ok: true`，但 agent 说有一步没做 | 那一步被 `--permission-policy deny` 拒绝了。`warnings` 和 `permissions[]` 里写着是哪一条 |
 | 子代理启动失败，`Account connection unavailable` | 会话里没有 `account:` 模型。`doctor` 看 `provider.accountModels`，原因在 `warnings` 里 |
 | 退出码 4，`response` 却是一份完整的回答 | 主 agent 已经做完，只是一个没停掉的后台任务让运行迟迟不结束。这份回答可以用，下次带 `--timeout 14400` |
+| 退出码 2，`has words on both sides of the option` | 任务文本不加引号时中间夹了选项，命令拒绝执行。把文本作为一个带引号的参数，用 `--file`，或者把选项放在文本前面 |
 | `warnings` 里说个人账号用不了，改用了 API 密钥 | 原因在括号里，常见的是没人在钥匙串弹窗上点"允许"。任务已在 API 密钥上完成 |
 | `warnings` 里有一条 `rate-limited` | 套餐限流，ZCode 已自己重试。不影响结果，只是慢了 |
 

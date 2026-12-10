@@ -108,7 +108,7 @@ Seven rules for an agent:
 | `wait [runId] [--timeout S]` | Waits for a background task and prints the result. Without a runId it takes the latest run |
 | `status [runId]` | The current state and the latest progress. A finished run includes its result |
 | `log [runId] [--follow] [--tail N]` | Shows progress as plain text. `--follow` keeps following |
-| `stop [runId]` | Stops the task, and the agent ends as "cancelled". If the task ended before `stop` arrived, `stop` prints the task's own result and does not relabel it as "stopped" |
+| `stop [runId]` | Stops the task, and the agent ends as "cancelled". If the task ended before `stop` arrived, `stop` prints the task's own result and does not relabel it as "stopped". When the background process is already gone, `stop` signals no process, not even one that has taken over its pid |
 | `list [--limit N]` | Recent runs, newest first |
 | `show [runId]` | The result and the full transcript, with the input and output of every tool call |
 | `sessions [--cwd DIR] [--limit N]` | Sessions that exist in ZCode, to find the id for `--session` |
@@ -128,7 +128,7 @@ Options of `run` and `start`:
 | `--thought-level <lvl>` | The reasoning depth, one of the levels the model supports. It applies when `--model` is absent, or when `--model` has no `$level`. When both give a level, `$level` wins |
 | `--permission-policy <allow\|deny>` | How to answer when a mode asks for permission. The default is `allow` |
 | `--timeout <sec>` | Stops the task after the timeout. `0` means no limit, and it is the default |
-| `--mcp-config <file>` | Extra MCP servers in the format `{"mcpServers": {...}}`, treated as user-level |
+| `--mcp-config <file>` | Extra MCP servers in the format `{"mcpServers": {...}}`, treated as user-level. A relative path is read from the directory the command runs in |
 | `--no-user-mcp` and `--no-workspace-mcp` | Leave out the user-level MCP servers, or the workspace-level ones |
 | `--no-account-models` | Does not hand the `account:<plan>/<model>` models to the session. It is on by default. With it off, a role whose `model` in `.zcode/agents/*.md` is an `account:` id cannot start |
 | `--credential <which>` | Which quota the requests on `account:` models spend. `auto` is the default. It uses the personal account first and switches to the API key when the account cannot be used or is out of quota. `login` allows only the personal account, and `api-key` allows only the API key |
@@ -148,13 +148,15 @@ fix each one, then run npm test and report the result.
 EOF
 ```
 
+When the task text is not quoted and has an option in the middle, the command refuses it. In `run fix the --quiet flag` it cannot tell whether those words are text or options, and shortening the text without a word would run a different task. Pass the text as one quoted argument, use `--file`, or put the options before the text.
+
 ### Exit codes
 
 | Code | Meaning | What to do |
 |---|---|---|
 | `0` | The task succeeded, `state: "completed"` | Read `response`. The exit code is also 0 when the agent says a tool does not exist or it cannot do something, and it is also 0 when the policy refused one step. Read `warnings` in those cases |
 | `1` | The task failed. The agent reported an error, the session could not be continued, the background process exited, or the agent process exited in the middle of the task | Read `error`. Ask a follow-up question with `--session`, or retry in a new session |
-| `2` | Usage error in an argument, a directory, or the task text | Read `error.message` and fix the command. ZCode does not start |
+| `2` | Usage error in an argument, a directory, or the task text | Read `error.message` and fix the command. `run` and `start` both check before starting anything: ZCode does not start, and no run record is left |
 | `3` | Environment problem. ZCode or the model configuration was not found | Run `doctor` |
 | `4` | Stopped after a timeout, `state: "timeout"` | Read `response` first. It may already be a complete answer. Then raise `--timeout`, or use `start` + `wait` |
 | `5` | Stopped by hand, `state: "stopped"` | Nothing to do |
@@ -354,6 +356,7 @@ The complete list of 17, with what was measured for each, is in [docs/troublesho
 | Exit code 0 and `ok: true`, but the agent says one step was not done | `--permission-policy deny` refused that step. `warnings` and `permissions[]` say which one |
 | A subagent cannot start, `Account connection unavailable` | The session has no `account:` model. `doctor` shows `provider.accountModels`, and the reason is in `warnings` |
 | Exit code 4, and `response` is a complete answer | The main agent was done, and only a background task that did not stop kept the run open. You can use the answer. Pass `--timeout 14400` next time |
+| Exit code 2, `has words on both sides of the option` | The task text was not quoted and had an option in the middle, so the command refused it. Pass the text as one quoted argument, use `--file`, or put the options before the text |
 | `warnings` says the personal account could not be used and the run went on with the API key | The reason is in the brackets. A common one is that nobody clicked "Allow" on the Keychain dialog. The task completed on the API key |
 | A `rate-limited` entry in `warnings` | The plan's rate limit. ZCode retried by itself. The result is not affected, the run only took longer |
 

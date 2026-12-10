@@ -17,9 +17,10 @@
 
 运行记录的根目录下另有两个文件，同样只有名字、id 和时间。`quota.json` 是哪份额度用完了、几点恢复。`plan-key-location.json` 是个人账号的密钥在 BigModel 的位置，见 [unattended.md](unattended.md)。
 
-- 运行记录默认保留 14 天，之后在下次 `start`、`run` 或 `list` 时清理（`ZCODE_BRIDGE_RETENTION_DAYS`，`0` 关闭）。
+- 运行记录默认保留 14 天，之后在下一条读写运行记录的命令（`run`、`start`、`wait`、`status`、`log`、`stop`、`list`、`show`）运行时清理（`ZCODE_BRIDGE_RETENTION_DAYS`，`0` 关闭）。
 - 目录权限为 `0700`，文件 `0600`。里面有 prompt、工具输入输出，可能包含代码里的敏感内容。
-- 后台进程异常退出（被 kill、机器重启）时，`wait` 会检测到并返回 `worker-lost`。agent 进程在管道断开后会自行终止正在执行的任务。
+- 后台进程异常退出（被 kill、机器重启）时，`wait` 会检测到并返回 `worker-lost`。agent 进程在管道断开后会自行终止正在执行的任务。认后台进程看的是它的命令行里有没有 worker 文件和这次运行的 id，不看 pid 是否存活，所以 pid 被别的进程占用时不会认错，`stop` 也不向那个进程发信号。
+- 记录损坏时命令如实报错，退出码 1。`status.json` 读不出一个 JSON 对象时，`status`、`show`、`stop`、`wait` 和 `log --follow` 报错并指出这个文件。状态已是结束而 `result.json` 不在或读不出来时，`wait` 报错返回，不会一直等。
 
 看一次运行：`status <runId>` 看状态和最近的进度，`log <runId>` 看纯文本进度，`show <runId>` 看结果和完整的对话记录。
 

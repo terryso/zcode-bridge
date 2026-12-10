@@ -34,7 +34,8 @@ import { EXIT, FINAL_STATES, errorDocument, exitCodeForState } from "./result.js
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const VERSION = JSON.parse(readFileSync(join(HERE, "..", "package.json"), "utf8")).version;
-const WORKER = join(HERE, "worker.js");
+const WORKER_FILE = "worker.js";
+const WORKER = join(HERE, WORKER_FILE);
 /** What `run` names its own process once it has a run id, so the other commands can tell it from whatever gets its pid later (see ownerAlive). */
 const RUN_TITLE = "zcode-bridge run";
 /**
@@ -176,17 +177,21 @@ function notFound(ctx, runId) {
  * Whether `status` still has the process that runs the task: the worker `start` launched, or the
  * `run` command itself. A live pid is not enough: the record of a process that died in a crash or
  * a reboot keeps its pid, and once the system hands that pid to another process `stop` used to
- * signal it (measured 2026-12-11). So the process is recognized by what `ps` says of it. The
- * worker's command line carries the worker file and the run id. `run` has no run id on its
+ * signal it (measured 2026-12-11). So the process is recognized by what `ps` says of it. A
+ * worker's command line ends with its file and the run id. The file's directory is not compared:
+ * the registry is shared by every checkout of the bridge on the machine, and the commands of a
+ * second checkout answered worker-lost over a live run of the first and wrote their error
+ * document over its record (found in review, measured 2026-12-11). The run id has to follow the
+ * worker file: a process that only mentions the id is not the worker. `run` has no run id on its
  * command line, so it takes the name RUN_TITLE as soon as it has one (measured on macOS, with
  * the system's Node and with the runtime bundled in ZCode: `ps` shows the new name).
  */
 function ownerAlive(status) {
   const { pid, runId } = status;
-  if (!pid || !isProcessAlive(pid)) return false;
+  if (!pid || !isProcessAlive(pid) || !isRunId(runId)) return false;
   const args = processArgs(pid);
-  if (args === null || !args.includes(runId)) return false;
-  return args.includes(WORKER) || args.startsWith(`${RUN_TITLE} ${runId}`);
+  if (args === null) return false;
+  return args.startsWith(`${RUN_TITLE} ${runId}`) || args.endsWith(`/${WORKER_FILE} ${runId}`);
 }
 
 /** Which case a run without its process is in: it exited, or its pid is another process's now. */

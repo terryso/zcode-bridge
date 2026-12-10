@@ -631,7 +631,8 @@ test("a run id of any other shape is a run that is not found, and nothing outsid
   const outsideStatus = join(outside, "status.json");
   writeFileSync(outsideStatus, JSON.stringify({ runId: "outside", state: "running", pid: process.pid }));
   const before = statSync(outsideStatus).mtimeMs;
-  const notAnId = ["../outside", join("20261211-010000-000001", "..", "..", "outside"), "/etc", "..", "latest"];
+  // "" too: it is an id that was given, not the absence of one.
+  const notAnId = ["../outside", join("20261211-010000-000001", "..", "..", "outside"), "/etc", "..", "latest", ""];
   const commands = [
     ...["status", "show", "stop", "wait", "log"].flatMap((name) => notAnId.map((id) => [name, id])),
     ["wait", "../outside", "--timeout", "1"],

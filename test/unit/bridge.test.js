@@ -659,6 +659,13 @@ test("hookWarnings: one entry for all the hooks that were left out, each with it
       `ZCode did not run the SessionStart hook declared in /w/.zcode/config.json (workspace_hooks_pending_trust). The task went on without the hook. ${howTo}`,
     ],
   );
+  // One hook that was left out more than once says how often, as the list for several does.
+  assert.deepEqual(
+    hookWarnings([{ key: "a", event: "PreToolUse", source: "/w/.zcode/config.json", reason: "workspace_hooks_pending_trust", count: 4, matcher: "Bash" }]),
+    [
+      `ZCode did not run the PreToolUse (Bash) hook declared in /w/.zcode/config.json (workspace_hooks_pending_trust). It was left out 4 times. The task went on without the hook. ${howTo}`,
+    ],
+  );
   // Several: every reason, every hook with its file, and how often it was left out.
   assert.deepEqual(
     hookWarnings([

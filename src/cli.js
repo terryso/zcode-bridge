@@ -255,8 +255,8 @@ async function commandRun(argv, ctx) {
   const text = await resolveTaskText(parsed, ctx.stdin);
   if (!String(text ?? "").trim()) throw new BridgeError(NO_TASK, { kind: "usage" });
   const request = buildRequest(parsed, text);
-  // Before anything is recorded: a request that cannot run is not a run. Checked here so `start`
-  // answers at once; the worker checks the same request again when it starts the task.
+  // A request that cannot run is not a run, so it is checked before anything is recorded.
+  // executeTask checks it again, which is what covers the worker of `start`.
   validateRequest(request);
   const store = storeFor(ctx.env);
   const run = store.create(request);
@@ -291,7 +291,7 @@ async function commandStart(argv, ctx) {
   const text = await resolveTaskText(parsed, ctx.stdin);
   if (!String(text ?? "").trim()) throw new BridgeError(NO_TASK, { kind: "usage" });
   const request = buildRequest(parsed, text);
-  validateRequest(request); // as in `run`: a bad request is answered here and leaves no record
+  validateRequest(request); // as in `run`: answered here, before a record and a process exist
   const store = storeFor(ctx.env);
   const run = store.create(request);
   const logFd = openSync(store.path(run.runId, "worker.log"), "a", 0o600);
@@ -473,7 +473,8 @@ async function commandStop(argv, ctx) {
     process.kill(status.pid, "SIGKILL");
     killed = true;
   }
-  // A worker that is still starting has no handler for the signal yet and dies on the spot.
+  // A worker that is still starting has no handler for the signal yet and dies on the spot
+  // (measured 2026-12-11: `stop` right after `start`).
   const message = killed
     ? `Run ${runId} did not stop within ${Math.round(STOP_GRACE_MS / 1000)} s and was killed.`
     : `Run ${runId} was asked to stop, and its worker exited without writing a result.`;

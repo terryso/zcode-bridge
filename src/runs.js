@@ -83,8 +83,8 @@ export function processArgs(pid) {
   if (result.error) {
     throw new BridgeError(`Could not read the command line of pid ${pid}: ${result.error.message}`, { kind: "bridge" });
   }
-  // ps exits with 1 for a pid that is gone. A live pid it shows nothing for is not a reading,
-  // and must not pass for one.
+  // ps exits with 1 for a pid that is gone. Any other failure on a live pid is not a reading and
+  // must not pass for one: the commands would take the worker for gone.
   if (result.status !== 0 && isProcessAlive(pid)) {
     throw new BridgeError(`Could not read the command line of pid ${pid}: ps exited with ${result.status}`, { kind: "bridge" });
   }

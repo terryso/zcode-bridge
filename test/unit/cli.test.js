@@ -589,3 +589,33 @@ test("wait ends on a run marked finished that has no result", async (t) => {
   assert.equal(waited.status, 1);
   assert.match(JSON.parse(waited.stdout).error.message, /marked completed but has no result/);
 });
+
+test("wait reads the result again before it calls a finished run resultless", async (t) => {
+  const io = sandbox(t);
+  const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
+  const run = store.create({ text: "finished in between", cwd: "/tmp" });
+  store.updateStatus(run.runId, { state: "running" });
+  // The worker finishes after `wait` read result.json and before it reads status.json. Two
+  // processes, so those two reads are not one reading (found while syncing the lifecycle model).
+  const real = { runId: run.runId, state: "completed", ok: true, exitCode: 0, response: "real" };
+  const original = RunStore.prototype.readStatus;
+  let fired = false;
+  // Only the status read of the wait loop: every command reads every status once before, in cleanup.
+  RunStore.prototype.readStatus = function patched(runId) {
+    const stack = new Error().stack.split("\n");
+    const caller = stack[stack.findIndex((line) => line.includes("patched")) + 2] ?? "";
+    if (!fired && runId === run.runId && caller.includes("commandWait")) {
+      fired = true;
+      this.writeResult(runId, real);
+      this.updateStatus(runId, { state: "completed", finishedAt: new Date().toISOString() });
+    }
+    return original.call(this, runId);
+  };
+  t.after(() => {
+    RunStore.prototype.readStatus = original;
+  });
+
+  assert.equal(await main(["wait", run.runId], io), 0);
+  assert.equal(fired, true, "the worker finished between the two reads");
+  assert.equal(json(io).response, "real");
+});

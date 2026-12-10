@@ -28,7 +28,7 @@ import { createReporter, describeEvent } from "./reporter.js";
 import { BridgeError } from "./protocol.js";
 import { CREDENTIAL_CHOICES, CODING_PLAN_PAIRS, loadAccountModels } from "./account.js";
 import { credentialsFile, keychainItemExists } from "./plan-login.js";
-import { RunStore, bridgeHome, isProcessAlive, preview } from "./runs.js";
+import { RunStore, bridgeHome, isProcessAlive, processArgs, preview } from "./runs.js";
 import { EXIT, errorDocument, exitCodeForState } from "./result.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -158,6 +158,26 @@ function notFound(ctx, runId) {
   );
   ctx.emit(document);
   return document.exitCode;
+}
+
+/**
+ * Whether `status` still has the worker `start` launched for it. A live pid is not enough: the
+ * record of a worker that died in a crash or a reboot keeps its pid, and once the system hands
+ * that pid to another process `stop` used to signal it (measured 2026-12-11). The worker's
+ * command line carries the worker file and the run id, so that is what is matched.
+ */
+function workerAlive(status) {
+  const { pid } = status;
+  if (!pid || !isProcessAlive(pid)) return false;
+  const args = processArgs(pid);
+  return args !== null && args.includes(WORKER) && args.includes(status.runId);
+}
+
+/** Which case a run without a worker is in: it exited, or its pid is another process's now. */
+function workerGone(status) {
+  return isProcessAlive(status.pid)
+    ? `the worker is gone and pid ${status.pid} now belongs to another process`
+    : "the worker exited without writing a result";
 }
 
 async function resolveTaskText(parsed, stdin) {
@@ -307,8 +327,8 @@ async function commandWait(argv, ctx) {
       return result.exitCode ?? exitCodeForState(result.state);
     }
     const status = store.readStatus(runId);
-    if (status.pid && !isProcessAlive(status.pid)) {
-      const message = `The worker process for run ${runId} (pid ${status.pid}) exited without writing a result. See ${store.path(runId, "worker.log")}`;
+    if (status.pid && !workerAlive(status)) {
+      const message = `Run ${runId} has no worker: ${workerGone(status)}. See ${store.path(runId, "worker.log")}`;
       const document = errorDocument(new Error(message), { kind: "worker-lost", runId });
       finalizeRun(store, runId, document);
       ctx.emit(document);
@@ -341,7 +361,7 @@ async function commandStatus(argv, ctx) {
     .slice(-15);
   ctx.emit({
     ...status,
-    alive: status.pid ? isProcessAlive(status.pid) : false,
+    alive: workerAlive(status),
     progress,
     result: publicResult(store.readResult(runId)),
   });
@@ -371,8 +391,8 @@ async function commandLog(argv, ctx) {
     printed = events.length;
     if (store.readResult(runId)) return 0;
     const status = store.readStatus(runId);
-    if (status.pid && !isProcessAlive(status.pid)) {
-      out("zcode-bridge: the worker exited without a result");
+    if (status.pid && !workerAlive(status)) {
+      out(`zcode-bridge: ${workerGone(status)}`);
       return 1;
     }
     await sleep(POLL_MS);
@@ -387,8 +407,8 @@ async function commandStop(argv, ctx) {
 
   const status = store.readStatus(runId);
   const finished = ["completed", "failed", "stopped", "timeout"].includes(status.state);
-  const alive = status.pid ? isProcessAlive(status.pid) : false;
-  if (finished || !alive) {
+  // Also false for a pid another process has by now: that one is never signalled.
+  if (finished || !workerAlive(status)) {
     const result = store.readResult(runId);
     if (result) {
       ctx.emit(publicResult(result));
@@ -413,11 +433,18 @@ async function commandStop(argv, ctx) {
       ctx.emit(publicResult(result));
       return result.exitCode ?? EXIT.stopped;
     }
-    if (!isProcessAlive(status.pid)) break;
+    if (!workerAlive(status)) break;
     await sleep(POLL_MS);
   }
-  if (isProcessAlive(status.pid)) process.kill(status.pid, "SIGKILL");
-  const message = `Run ${runId} did not stop within ${Math.round(STOP_GRACE_MS / 1000)} s and was killed.`;
+  let killed = false;
+  if (workerAlive(status)) {
+    process.kill(status.pid, "SIGKILL");
+    killed = true;
+  }
+  // A worker that is still starting has no handler for the signal yet and dies on the spot.
+  const message = killed
+    ? `Run ${runId} did not stop within ${Math.round(STOP_GRACE_MS / 1000)} s and was killed.`
+    : `Run ${runId} was asked to stop, and its worker exited without writing a result.`;
   const document = errorDocument(new Error(message), { kind: "stopped", exitCode: EXIT.stopped, runId });
   finalizeRun(store, runId, document);
   ctx.emit(document);
@@ -442,7 +469,7 @@ async function commandShow(argv, ctx) {
     return 0;
   }
   const status = store.readStatus(runId);
-  ctx.emit({ ...status, alive: status.pid ? isProcessAlive(status.pid) : false, result: null });
+  ctx.emit({ ...status, alive: workerAlive(status), result: null });
   return 0;
 }
 

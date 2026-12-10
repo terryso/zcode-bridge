@@ -24,6 +24,8 @@ import {
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { BridgeError } from "./protocol.js";
 
 export const RUN_FILES = {
   request: "request.json",
@@ -69,6 +71,24 @@ export function isProcessAlive(pid) {
   } catch (error) {
     return error.code === "EPERM";
   }
+}
+
+/**
+ * The command line of `pid` as the system reports it, or null when there is no such process.
+ * A pid alone does not say which process it is, so the commands read this before they conclude
+ * anything about a run's worker (see `workerAlive` in src/cli.js).
+ */
+export function processArgs(pid) {
+  const result = spawnSync("/bin/ps", ["-o", "args=", "-p", String(pid)], { encoding: "utf8" });
+  if (result.error) {
+    throw new BridgeError(`Could not read the command line of pid ${pid}: ${result.error.message}`, { kind: "bridge" });
+  }
+  // ps exits with 1 for a pid that is gone. A live pid it shows nothing for is not a reading,
+  // and must not pass for one.
+  if (result.status !== 0 && isProcessAlive(pid)) {
+    throw new BridgeError(`Could not read the command line of pid ${pid}: ps exited with ${result.status}`, { kind: "bridge" });
+  }
+  return result.status === 0 ? result.stdout.trim() : null;
 }
 
 export class RunStore {

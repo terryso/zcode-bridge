@@ -320,6 +320,9 @@ export async function runTurn(client, {
     tools: new Map(),
     fileChangeItems: null,
     title: null,
+    // Hooks of the workspace ZCode reported as not run, one entry per hook. Not part of the
+    // document: executeTask turns them into a warning.
+    skippedHooks: [],
   };
   // Turns the agent starts on its own. `active` is the one running; `ends` holds the end events
   // the waiting loop has not taken yet, so a turn that starts and ends while the loop is reading
@@ -510,6 +513,26 @@ export async function runTurn(client, {
     return { chain, outcome: chain.at(-1) };
   };
 
+  /** A hook ZCode reported as not run (see isLeftOutHook). One entry per hook; each further report of it only counts. */
+  const noteSkippedHook = (payload) => {
+    const stringOf = (value) => (typeof value === "string" && value ? value : null);
+    const hook = {
+      key: stringOf(payload.hookSource) ?? JSON.stringify([payload.hookEventName, payload.descriptor?.sourcePath, payload.hookIndex]),
+      event: stringOf(payload.hookEventName) ?? "hook",
+      source: stringOf(payload.descriptor?.sourcePath),
+      matcher: stringOf(payload.matcher),
+      reason: stringOf(payload.errorCode),
+      count: 1,
+    };
+    const seen = turn.skippedHooks.find((entry) => entry.key === hook.key);
+    if (seen) {
+      seen.count += 1;
+      return;
+    }
+    turn.skippedHooks.push(hook);
+    onEvent("warning", { message: skippedHookNotice(hook) });
+  };
+
   const onNotification = (method, params) => {
     if (method === "v4/telemetry/event") return telemetry.onNotification(params);
     if (method !== "session/event" || params?.sessionId !== sessionId) return;
@@ -596,6 +619,8 @@ export async function runTurn(client, {
       case "session.updated": {
         if (Array.isArray(payload.items)) turn.fileChangeItems = payload.items;
         else if (Array.isArray(payload.fileChanges?.items)) turn.fileChangeItems = payload.fileChanges.items;
+        // Every hook run is reported in an event of this type too (measured on ZCode 4.2.0).
+        if (isLeftOutHook(payload)) noteSkippedHook(payload);
         return;
       }
       case "session.titleUpdated": {
@@ -881,7 +906,31 @@ export function shapeTurn({
     messages: turn.messages ?? null,
     // Model requests ZCode retried, for executeTask's warnings; not part of the public result either.
     modelRetries: telemetry?.retries ?? [],
+    // Hooks that were not run, for executeTask's warnings; not part of the public result either.
+    skippedHooks: turn.skippedHooks ?? [],
   };
+}
+
+/**
+ * Whether a hook report says the hook was not run at all, as a project's hooks are not while
+ * nobody has trusted the declaration they come from. ZCode says "blocked" for that and for a hook
+ * that did run and stopped the tool call, so the reason code is what tells them apart: only the
+ * first comes with one, and it starts with "workspace_hook" (read from ZCode 4.2.0's source;
+ * measured for workspace_hooks_pending_trust).
+ */
+function isLeftOutHook(payload) {
+  return typeof payload.hookEventName === "string" && payload.outcome === "blocked" && String(payload.errorCode ?? "").startsWith("workspace_hook");
+}
+
+/** `SessionStart (startup)`: a hook's event and what it was set to match. */
+export function hookName(hook) {
+  return hook.matcher ? `${hook.event} (${hook.matcher})` : hook.event;
+}
+
+/** Said once per hook while the run goes on; the result's warning sums them up. */
+export function skippedHookNotice(hook) {
+  const where = hook.source ? ` declared in ${hook.source}` : "";
+  return `ZCode did not run the ${hookName(hook)} hook${where}${hook.reason ? ` (${hook.reason})` : ""}.`;
 }
 
 /** Read-only transcript of a session: user prompts, assistant text and tool calls in order. */

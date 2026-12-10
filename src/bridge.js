@@ -28,7 +28,16 @@ import { createHostHandlers, PERMISSION_POLICIES, permissionWarnings } from "./h
 import { BridgeError, ZCodeClient } from "./protocol.js";
 import { describeRetryCause } from "./reporter.js";
 import { quotaResetTime } from "./quota.js";
-import { MODES, listSessions, openSession, parseModelSelection, runTurn, transcriptFromMessages } from "./session.js";
+import {
+  MODES,
+  hookName,
+  listSessions,
+  openSession,
+  parseModelSelection,
+  runTurn,
+  skippedHookNotice,
+  transcriptFromMessages,
+} from "./session.js";
 import { RESULT_SCHEMA, classifyOutcome } from "./result.js";
 import { bridgeHome } from "./runs.js";
 
@@ -254,6 +263,13 @@ export function mergeAttempts(attempts) {
       }
     }
   }
+  // The hooks not run: one entry per hook again, each with what the attempts add to its count.
+  const skippedHooks = new Map();
+  for (const hook of all.flatMap((turn) => turn.skippedHooks ?? [])) {
+    const seen = skippedHooks.get(hook.key);
+    if (seen) seen.count += hook.count;
+    else skippedHooks.set(hook.key, { ...hook });
+  }
   return {
     ...last,
     turnCount: numeric((turn) => turn.turnCount),
@@ -263,6 +279,7 @@ export function mergeAttempts(attempts) {
     toolCalls: all.flatMap((turn) => turn.toolCalls ?? []),
     fileChanges: [...fileChanges.values()],
     modelRetries: all.flatMap((turn) => turn.modelRetries ?? []),
+    skippedHooks: [...skippedHooks.values()],
   };
 }
 
@@ -485,8 +502,8 @@ export async function executeTask(request, { env = process.env, home, onEvent = 
   }
 
   const outcome = classifyOutcome(turn);
-  // `messages` feeds the transcript below and `modelRetries` the warnings; neither is in the document.
-  const { messages, modelRetries, ...turnResult } = turn;
+  // `messages` feeds the transcript below, `modelRetries` and `skippedHooks` the warnings; none of them is in the document.
+  const { messages, modelRetries, skippedHooks, ...turnResult } = turn;
   // What the run's credentials were and why they changed; says which quota was spent, never a credential.
   const credentials = started.credentials?.report() ?? null;
   return {
@@ -513,13 +530,15 @@ export async function executeTask(request, { env = process.env, home, onEvent = 
     questions: started.record.questions,
     // Things that did not stop the task but explain it: servers the bridge could not pass,
     // workspace servers ZCode has not trusted, trust that could not be recorded, model requests
-    // ZCode had to retry, a credential that was out of quota or could not be used. Then what was
-    // approved or refused on the user's behalf: a refusal leaves the turn a success.
+    // ZCode had to retry, a credential that was out of quota or could not be used, hooks of the
+    // workspace that were not run. Then what was approved or refused on the user's behalf: a
+    // refusal leaves the turn a success.
     warnings: [
       ...warnings,
       ...permissionWarnings(started.record.permissions),
       ...retryWarnings(modelRetries),
       ...credentialWarnings({ ...credentials, failed: quotaFailure(turn) !== null }),
+      ...hookWarnings(skippedHooks),
     ],
     // The credentials that answered this run's model requests, in order of their first use:
     // "login" is the personal account, "api-key" the coding plan API key. Empty when none was asked for.
@@ -558,6 +577,31 @@ export function retryWarnings(retries = []) {
     const who = [...agents].map(([name, n]) => `${name} ${n}`).join(", ");
     return `ZCode retried ${count} model request${count === 1 ? " that " : "s that "}${what}: ${who}. The run took longer because of it.`;
   });
+}
+
+/** Hooks one `warnings` entry lists before it only counts the rest. */
+const LISTED_HOOKS = 8;
+const HOOK_TRUST_HINT =
+  "ZCode runs a project's hooks only once their declaration is trusted: see ZCode's own \"zcode hooks trust\" command, then start a new session.";
+
+/**
+ * One `warnings` entry for the hooks of the workspace ZCode did not run, because nobody has
+ * trusted the declaration they come from. The turn goes on without them: measured on ZCode 4.2.0,
+ * the exit code was 0 and nothing else in the result said that a hook had been left out. The
+ * entry names each hook with its event and its file, and how often it was left out.
+ */
+export function hookWarnings(skipped = []) {
+  if (skipped.length === 0) return [];
+  if (skipped.length === 1) return [`${skippedHookNotice(skipped[0])} The task went on without the hook. ${HOOK_TRUST_HINT}`];
+  const reasons = [...new Set(skipped.map((hook) => hook.reason).filter(Boolean))];
+  const listed = skipped
+    .slice(0, LISTED_HOOKS)
+    .map((hook) => `${hookName(hook)}${hook.source ? ` from ${hook.source}` : ""}${hook.count > 1 ? `, ${hook.count} times` : ""}`);
+  const rest = skipped.length - LISTED_HOOKS;
+  return [
+    `ZCode did not run ${skipped.length} hooks declared in this project${reasons.length ? ` (${reasons.join(", ")})` : ""}: ` +
+      `${listed.join("; ")}${rest > 0 ? `; and ${rest} more` : ""}. The task went on without them. ${HOOK_TRUST_HINT}`,
+  ];
 }
 
 /** Lists persisted ZCode sessions (all, or one workspace) using a short-lived agent process. */

@@ -5,7 +5,7 @@
 import { describe, it, test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -622,7 +622,8 @@ it("project hooks ZCode did not run are named in warnings; hooks that ran are no
   const box = sandbox(t, null);
   const events = [];
   const result = await run(box, { text: "skip a project hook" }, (type, data) => events.push([type, data]));
-  const config = join(box.repo, ".zcode", "config.json");
+  // The fake agent is a process of its own, so it reports the real path (/private/var on macOS).
+  const config = join(realpathSync(box.repo), ".zcode", "config.json");
 
   // The turn itself is a success: measured on ZCode 4.2.0, the exit code was 0 and nothing said so.
   assert.equal(result.state, "completed");

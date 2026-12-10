@@ -1,7 +1,7 @@
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { spawn, spawnSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -33,6 +33,41 @@ function sandbox(t, extraEnv = {}) {
 }
 
 const json = (io) => JSON.parse(io.output.stdout);
+
+// Stand-in processes started below that are not this test's children.
+const orphans = [];
+after(() => {
+  for (const pid of orphans) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      /* already gone */
+    }
+  }
+});
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const waitDead = (pid, maxMs = 3000) => {
+  const started = Date.now();
+  while (isProcessAlive(pid) && Date.now() - started < maxMs) sleepSync(5);
+};
+
+/** The frame that called the function named `patched`, as `new Error().stack` lists it. */
+const callerOf = (stack, depth) => stack[stack.findIndex((line) => line.includes("patched")) + depth] ?? "";
+
+/** A process with the worker's command line that is not this test's child, so the system reaps
+ *  it without the test's help and it does not linger as a zombie. The commands take it for the
+ *  worker of `runId`. */
+function orphanWorker(io, runId) {
+  const worker = fileURLToPath(new URL("../../src/worker.js", import.meta.url));
+  const pidFile = join(io.root, `stand-in-${runId}.pid`);
+  execFileSync("/bin/sh", [
+    "-c",
+    `exec "${process.execPath}" -e "setInterval(() => {}, 1000)" -- "${worker}" "${runId}" >/dev/null 2>&1 & echo $! > "${pidFile}"`,
+  ]);
+  const pid = Number(readFileSync(pidFile, "utf8").trim());
+  orphans.push(pid);
+  return pid;
+}
 
 function withoutProvider(env) {
   env.ZCODE_DATA_BASE_DIR = env.ZCODE_DATA_BASE_DIR ?? join(env.ZCODE_BRIDGE_HOME, "empty-data");
@@ -667,4 +702,92 @@ test("wait reads the result again before it calls a finished run resultless", as
   assert.equal(await main(["wait", run.runId], io), 0);
   assert.equal(fired, true, "the worker finished between the two reads");
   assert.equal(json(io).response, "real");
+});
+
+// The worker can write its result, mark the run finished and exit while a command is between its
+// read of result.json and its next look at the process. That look takes a `ps` call, and before
+// 2026-12-11 the commands concluded from the earlier read: `wait` answered worker-lost (measured
+// 4 of 80 background runs) and `stop` wrote its error document over the result (12 of 12).
+
+test("wait does not call a run lost when its worker wrote the result during the check", async (t) => {
+  const io = sandbox(t);
+  const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
+  const run = store.create({ text: "finishing", cwd: "/tmp" });
+  // A pid that is dead, as the worker's is by the time of the probe.
+  store.updateStatus(run.runId, { state: "running", pid: 2147483646 });
+  const real = { runId: run.runId, state: "completed", ok: true, exitCode: 0, response: "real" };
+  const original = RunStore.prototype.readStatus;
+  // The status read returns what the file said, and the worker finishes before it returns.
+  RunStore.prototype.readStatus = function patched(runId) {
+    const snapshot = original.call(this, runId);
+    const caller = callerOf(new Error().stack.split("\n"), 2);
+    if (snapshot.state === "running" && runId === run.runId && caller.includes("commandWait")) {
+      this.writeResult(runId, real);
+      this.updateStatus(runId, { state: "completed", finishedAt: new Date().toISOString() });
+    }
+    return snapshot;
+  };
+  t.after(() => {
+    RunStore.prototype.readStatus = original;
+  });
+
+  assert.equal(await main(["wait", run.runId], io), 0);
+  assert.equal(json(io).response, "real");
+  assert.equal(store.readStatus(run.runId).state, "completed", "the record was not rewritten as a failure");
+});
+
+/** Lets `command` read that there is no result, then has the worker of `runId` write `real` and exit. */
+function workerFinishesDuringTheProbe(t, io, { run, pid, real }, command) {
+  const original = RunStore.prototype.readResult;
+  let fired = false;
+  RunStore.prototype.readResult = function patched(runId) {
+    const value = original.call(this, runId);
+    const caller = callerOf(new Error().stack.split("\n"), 1);
+    if (!fired && runId === run.runId && value === null && caller.includes(command)) {
+      fired = true;
+      this.writeResult(runId, real);
+      this.updateStatus(runId, { state: real.state, finishedAt: new Date().toISOString() });
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        /* stop's SIGTERM got there first */
+      }
+      waitDead(pid);
+    }
+    return value;
+  };
+  t.after(() => {
+    RunStore.prototype.readResult = original;
+  });
+  return () => fired;
+}
+
+test("stop reports the result the worker wrote while stop was looking at the process", { timeout: 20_000 }, async (t) => {
+  const io = sandbox(t);
+  const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
+  const run = store.create({ text: "stopping", cwd: "/tmp" });
+  const pid = orphanWorker(io, run.runId);
+  store.updateStatus(run.runId, { state: "running", pid });
+  const real = { runId: run.runId, state: "stopped", ok: false, exitCode: 5, response: "real" };
+  const fired = workerFinishesDuringTheProbe(t, io, { run, pid, real }, "commandStop");
+
+  assert.equal(await main(["stop", run.runId], io), 5);
+  assert.equal(fired(), true, "the worker finished between the read and the probe");
+  assert.equal(json(io).state, "stopped");
+  assert.equal(json(io).response, "real");
+  assert.deepEqual(store.readResult(run.runId).response, "real", "no error document was written over it");
+});
+
+test("log --follow ends quietly when the worker wrote the result during the check", { timeout: 20_000 }, async (t) => {
+  const io = sandbox(t);
+  const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
+  const run = store.create({ text: "stopping", cwd: "/tmp" });
+  const pid = orphanWorker(io, run.runId);
+  store.updateStatus(run.runId, { state: "running", pid });
+  const real = { runId: run.runId, state: "completed", ok: true, exitCode: 0, response: "real" };
+  const fired = workerFinishesDuringTheProbe(t, io, { run, pid, real }, "commandLog");
+
+  assert.equal(await main(["log", run.runId, "--follow"], io), 0);
+  assert.equal(fired(), true, "the worker finished between the read and the probe");
+  assert.doesNotMatch(io.output.stdout, /exited without writing a result/);
 });

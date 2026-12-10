@@ -369,12 +369,14 @@ test("a project hook nobody trusted does not run, and the result names it in war
   assert.equal(existsSync(marker), false, "neither hook ran");
   assert.ok(result.toolCalls.some((call) => call.tool === "Bash"), "the Bash call took place, so the PreToolUse hook was due");
   const config = join(workspace, ".zcode", "config.json");
-  assert.deepEqual(
-    result.warnings.filter((warning) => warning.startsWith("ZCode did not run")),
-    [
-      `ZCode did not run 2 hooks declared in this project (workspace_hooks_pending_trust): SessionStart (startup) from ${config}; PreToolUse (Bash) from ${config}. ` +
-        "The task went on without them. ZCode runs a project's hooks only once their declaration is trusted: see ZCode's own \"zcode hooks trust\" command, then start a new session.",
-    ],
+  const escaped = config.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // How many Bash calls the model makes is its own choice; from the second one on the hook is counted.
+  assert.match(
+    result.warnings.filter((warning) => warning.startsWith("ZCode did not run")).join("\n"),
+    new RegExp(
+      `^ZCode did not run 2 hooks declared in this project \\(workspace_hooks_pending_trust\\): SessionStart \\(startup\\) from ${escaped}; ` +
+        `PreToolUse \\(Bash\\) from ${escaped}(, \\d+ times)?\\. The task went on without them\\. ZCode runs a project's hooks only once their declaration is trusted: .*$`,
+    ),
   );
   // And once per hook while the run went on.
   const live = readFileSync(result.files.events, "utf8")

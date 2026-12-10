@@ -239,7 +239,7 @@ EOF
 | `fileChanges[]` | 这次任务里主 agent 改动过的文件及增删行数，各轮合计 |
 | `permissions[]` | 需要授权时，被问到的操作和桥接给出的答复。`decidedBy` 是 `policy:allow`、`policy:deny`、`plan` 或 `hook`。每次请求在 `warnings` 里都有一条汇总 |
 | `questions[]` | agent 的提问或计划审批，以及它们是怎么结束的 |
-| `warnings` | 没有中止任务、但会影响你怎么读这一轮的提示。任务没做成时先看这里。它记录 ZCode 请求过确认的操作，有被策略自动批准的一条和被拒绝的一条。它也说明某个工具用不了的原因，例如桥接没能带入的 server，或者 ZCode 未授信的工作区 server。`account:` 模型没能交给会话时，这里有说明。ZCode 重试过的模型请求也记在这里，例如几个子代理同时启动时达到了套餐限流。凭据的情况同样在这里，例如个人账号用不了而换到了 API 密钥、某份额度用完、所有凭据都到了上限 |
+| `warnings` | 没有中止任务、但会影响你怎么读这一轮的提示。任务没做成时先看这里。它记录 ZCode 请求过确认的操作，有被策略自动批准的一条和被拒绝的一条。它也说明某个工具用不了的原因，例如桥接没能带入的 server，或者 ZCode 未授信的工作区 server。`account:` 模型没能交给会话时，这里有说明。ZCode 重试过的模型请求也记在这里，例如几个子代理同时启动时达到了套餐限流。凭据的情况同样在这里，例如个人账号用不了而换到了 API 密钥、某份额度用完、所有凭据都到了上限。工作区里没运行的项目 hook 也记在这里，写明事件和声明它的文件 |
 | `mcpServers` | 带入会话的 MCP server，写作 `作用域:名称`。插件自带的 server 不在此列，它们总是随会话加载 |
 | `mcpUntrusted`、`mcpTrusted` | `mcpUntrusted` 是因未被授信而没有连接的工作区 server，`mcpTrusted` 是本次运行授信的 server。各项含 `name`、`sourcePaths`、`display`，其中 `display` 是 ZCode 给人看的声明摘要 |
 | `usage`、`durationMs` | 主会话的 token 用量与耗时，各轮合计。子代理自己的用量不在 `usage` 里，在 `subagentUsage` 里 |
@@ -339,7 +339,7 @@ agent 的 shell 继承桥接进程的 `PATH`。调用方的环境很干净时（
 - 桥接发起的会话不会在桌面 app 运行期间出现在侧栏里。任务跑完后重启桌面 app，它出现在 `--cwd` 那个项目的列表里（实测重启后 15 秒内在），可以在桌面 app 里接着提问（在桌面 app 里发下一条消息这一步没有试过）。在那之前 `sessions` 能列出，`--session` 能续接。
 - 插件自带的 MCP server 不一定都连得上。官方插件向桌面 host 索取身份头的 server 用不了，依赖桌面加密凭据的 MCP OAuth server 无法认证。没被应答的请求列在 `hostRequestsNotServed` 里。
 - 账号模型只覆盖个人编程套餐。闲时套餐、高速卡、团队套餐、z.ai 账号没有覆盖。
-- 项目里声明的 hooks 不会运行，结果里也不提（实测）。Computer Use、内置浏览器控制这类由桌面 host 代为执行的能力不可用。不支持附件，把文件路径写进 prompt，agent 自己会读。
+- 项目里声明的 hooks 要先授信才运行，桥接没有 hooks 的授信命令。没运行的 hook 写在 `warnings` 里（实测）。Computer Use、内置浏览器控制这类由桌面 host 代为执行的能力不可用。不支持附件，把文件路径写进 prompt，agent 自己会读。
 - 不要续接正在桌面 app 里打开、且正在运行的会话。
 - 一轮简单任务约 3 万到 8 万 token，绝大部分是缓存命中的系统提示。会派子代理的任务贵得多。
 - 后台任务的等待没有上限，以 2.5 秒的安静窗口收尾。实测过的范围是单层委派和一次完整的 arena 运行。pstack 的其它剧本和多层委派没有经桥接跑过。

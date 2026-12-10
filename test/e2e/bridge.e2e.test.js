@@ -338,6 +338,57 @@ test("a task that `run` started in its own process is seen by status and wait, a
   assert.equal(await exited, 5);
 });
 
+test("a project hook nobody trusted does not run, and the result names it in warnings", opts, async () => {
+  // Like a workspace MCP server, a hook declared in the workspace runs only after the user has
+  // trusted its declaration. The run goes on without it, so this is the only place that says so.
+  const workspace = join(ROOT, "hooks-ws");
+  const marker = join(ROOT, "hook-ran");
+  mkdirSync(join(workspace, ".zcode"), { recursive: true });
+  writeFileSync(
+    join(workspace, ".zcode", "config.json"),
+    JSON.stringify({
+      hooks: {
+        enabled: true,
+        events: {
+          SessionStart: [{ matcher: "startup", hooks: [{ type: "command", command: `/bin/sh -c 'echo ran > ${marker}'` }] }],
+          PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `/bin/sh -c 'echo ran > ${marker}'` }] }],
+        },
+      },
+    }),
+  );
+  const run = await bridge([
+    "run",
+    "用 Bash 运行 echo hi，不要做别的。然后只回复两个字：done",
+    "--cwd",
+    workspace,
+    "--compact",
+  ]);
+  assert.equal(run.code, 0, run.stderr || run.stdout);
+  const result = run.json();
+  assert.equal(result.state, "completed", "the turn is a success although the hooks were left out");
+  assert.equal(existsSync(marker), false, "neither hook ran");
+  assert.ok(result.toolCalls.some((call) => call.tool === "Bash"), "the Bash call took place, so the PreToolUse hook was due");
+  const config = join(workspace, ".zcode", "config.json");
+  assert.deepEqual(
+    result.warnings.filter((warning) => warning.startsWith("ZCode did not run")),
+    [
+      `ZCode did not run 2 hooks declared in this project (workspace_hooks_pending_trust): SessionStart (startup) from ${config}; PreToolUse (Bash) from ${config}. ` +
+        "The task went on without them. ZCode runs a project's hooks only once their declaration is trusted: see ZCode's own \"zcode hooks trust\" command, then start a new session.",
+    ],
+  );
+  // And once per hook while the run went on.
+  const live = readFileSync(result.files.events, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line))
+    .filter((event) => event.type === "warning")
+    .map((event) => event.message);
+  assert.deepEqual(live, [
+    `ZCode did not run the SessionStart (startup) hook declared in ${config} (workspace_hooks_pending_trust).`,
+    `ZCode did not run the PreToolUse (Bash) hook declared in ${config} (workspace_hooks_pending_trust).`,
+  ]);
+});
+
 test("run --timeout: a task that runs too long is stopped and reported as a timeout", opts, async () => {
   const run = await bridge(["run", LONG_TASK, "--cwd", WS, "--timeout", "45"]);
   assert.equal(run.code, 4, run.stderr || run.stdout);

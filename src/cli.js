@@ -207,10 +207,11 @@ function deliver(ctx, result) {
   return result.exitCode ?? exitCodeForState(result.state);
 }
 
-/** The status of a run that exists. A damaged status file is named, not read as "no pid". */
+/** The status of a run that exists. A damaged status file is named, not read as "no pid". An
+ *  array is a JSON value and not a status: through here it read as one with every field missing. */
 function statusOf(store, runId) {
   const status = store.readStatus(runId);
-  if (!status || typeof status !== "object") {
+  if (!status || typeof status !== "object" || Array.isArray(status)) {
     throw new BridgeError(`The status.json of run ${runId} is not readable as a JSON object: ${store.path(runId, "status.json")}`, {
       kind: "bridge",
       runId,

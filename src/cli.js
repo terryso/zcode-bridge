@@ -30,7 +30,7 @@ import { BridgeError } from "./protocol.js";
 import { CREDENTIAL_CHOICES, CODING_PLAN_PAIRS, loadAccountModels } from "./account.js";
 import { credentialsFile, keychainItemExists } from "./plan-login.js";
 import { RunStore, bridgeHome, isProcessAlive, processArgs, preview } from "./runs.js";
-import { EXIT, errorDocument, exitCodeForState } from "./result.js";
+import { EXIT, FINAL_STATES, errorDocument, exitCodeForState } from "./result.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const VERSION = JSON.parse(readFileSync(join(HERE, "..", "package.json"), "utf8")).version;
@@ -183,6 +183,18 @@ function workerGone(status) {
     : "the worker exited without writing a result";
 }
 
+/** The status of a run that exists. A damaged status file is named, not read as "no pid". */
+function statusOf(store, runId) {
+  const status = store.readStatus(runId);
+  if (!status || typeof status !== "object") {
+    throw new BridgeError(`The status.json of run ${runId} is not readable as a JSON object: ${store.path(runId, "status.json")}`, {
+      kind: "bridge",
+      runId,
+    });
+  }
+  return status;
+}
+
 async function resolveTaskText(parsed, stdin) {
   if (parsed.file === "-") return readStdin(stdin);
   if (parsed.file) return readFileSync(parsed.file, "utf8");
@@ -233,7 +245,7 @@ function reporterFor(store, runId, request, { quiet, stderr }) {
     log: (line) => store.appendLog(runId, line),
     progress: quiet ? undefined : (line) => stderr.write(`${clock(new Date().toISOString())} ${line}\n`),
     appendWire: request.recordWire
-      ? (line) => appendFileSync(store.path(runId, "wire.ndjson"), line)
+      ? (line) => appendFileSync(store.path(runId, "wire.ndjson"), line, { mode: 0o600 })
       : undefined,
   });
 }
@@ -334,7 +346,15 @@ async function commandWait(argv, ctx) {
       ctx.emit(publicResult(result));
       return result.exitCode ?? exitCodeForState(result.state);
     }
-    const status = store.readStatus(runId);
+    const status = statusOf(store, runId);
+    // The worker writes result.json before it marks the run finished, so this takes a record
+    // whose result was deleted or damaged. Without it `wait` had no end (measured 2026-12-11).
+    if (FINAL_STATES.includes(status.state)) {
+      const message = `Run ${runId} is marked ${status.state} but has no result: ${store.path(runId, "result.json")} is missing or not readable.`;
+      const document = errorDocument(new Error(message), { kind: "bridge", runId });
+      ctx.emit(document);
+      return document.exitCode;
+    }
     if (status.pid && !workerAlive(status)) {
       const message = `Run ${runId} has no worker: ${workerGone(status)}. See ${store.path(runId, "worker.log")}`;
       const document = errorDocument(new Error(message), { kind: "worker-lost", runId });
@@ -359,7 +379,7 @@ async function commandStatus(argv, ctx) {
   const store = storeFor(ctx.env);
   const runId = resolveRun(store, positionals[0]);
   if (!runId) return notFound(ctx, positionals[0]);
-  const status = store.readStatus(runId);
+  const status = statusOf(store, runId);
   const progress = store
     .readEvents(runId)
     .flatMap((event) => {
@@ -398,7 +418,7 @@ async function commandLog(argv, ctx) {
     for (const event of events.slice(Math.max(printed, events.length - tail))) out(formatEvent(event));
     printed = events.length;
     if (store.readResult(runId)) return 0;
-    const status = store.readStatus(runId);
+    const status = statusOf(store, runId);
     if (status.pid && !workerAlive(status)) {
       out(`zcode-bridge: ${workerGone(status)}`);
       return 1;
@@ -413,10 +433,9 @@ async function commandStop(argv, ctx) {
   const runId = resolveRun(store, positionals[0]);
   if (!runId) return notFound(ctx, positionals[0]);
 
-  const status = store.readStatus(runId);
-  const finished = ["completed", "failed", "stopped", "timeout"].includes(status.state);
-  // Also false for a pid another process has by now: that one is never signalled.
-  if (finished || !workerAlive(status)) {
+  const status = statusOf(store, runId);
+  if (FINAL_STATES.includes(status.state) || !workerAlive(status)) {
+    // Also false for a pid another process has by now: that one is never signalled.
     const result = store.readResult(runId);
     if (result) {
       ctx.emit(publicResult(result));
@@ -476,7 +495,7 @@ async function commandShow(argv, ctx) {
     ctx.emit(result); // full document, transcript included
     return 0;
   }
-  const status = store.readStatus(runId);
+  const status = statusOf(store, runId);
   ctx.emit({ ...status, alive: workerAlive(status), result: null });
   return 0;
 }

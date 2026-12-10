@@ -33,7 +33,7 @@ export async function runWorker(runId, { env = process.env } = {}) {
   const reporter = createReporter({
     appendEvents: (events) => store.appendEvents(runId, events),
     log,
-    appendWire: request.recordWire ? (line) => appendFileSync(wirePath, line) : undefined,
+    appendWire: request.recordWire ? (line) => appendFileSync(wirePath, line, { mode: 0o600 }) : undefined,
   });
 
   let result;

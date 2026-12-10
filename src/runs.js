@@ -162,7 +162,7 @@ export class RunStore {
   }
 
   appendLog(runId, text) {
-    if (text) appendFileSync(this.path(runId, RUN_FILES.log), text.endsWith("\n") ? text : `${text}\n`);
+    if (text) appendFileSync(this.path(runId, RUN_FILES.log), text.endsWith("\n") ? text : `${text}\n`, { mode: 0o600 });
   }
 
   /** Opens the log for a long-lived writer (the worker) so lines land immediately. */

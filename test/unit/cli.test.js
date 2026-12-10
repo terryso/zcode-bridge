@@ -126,7 +126,8 @@ test("a relative --mcp-config is read from where the caller is, in start as in r
   io.output.stdout = "";
   assert.equal(await main(["start", "hello", "--cwd", workspace, "--mcp-config", "extra-mcp.json", "--no-user-mcp", "--quiet"], { ...io, env }), 0);
   const { runId } = json(io);
-  assert.equal(new RunStore({ home: io.env.ZCODE_BRIDGE_HOME }).readRequest(runId).mcpConfig, join(io.root, "extra-mcp.json"));
+  // process.cwd() reports the real path, which on macOS is /private/var and not /var.
+  assert.equal(new RunStore({ home: io.env.ZCODE_BRIDGE_HOME }).readRequest(runId).mcpConfig, join(process.cwd(), "extra-mcp.json"));
   io.output.stdout = "";
   assert.equal(await main(["wait", runId, "--compact"], { ...io, env }), 0);
   assert.ok(json(io).mcpServers.includes("user:extra-server"), "the worker, whose directory is the task's, found the file");

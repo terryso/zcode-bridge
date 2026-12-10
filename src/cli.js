@@ -21,6 +21,7 @@ import {
   fetchSessions,
   probeAgent,
   resumedFromPlan,
+  validateRequest,
 } from "./bridge.js";
 import { inspectEnvironment, isDirectory } from "./env.js";
 import { readDesktopSettings } from "./settings.js";
@@ -201,7 +202,8 @@ function buildRequest(parsed, text) {
     thoughtLevel: parsed.thoughtLevel,
     permissionPolicy: parsed.permissionPolicy,
     timeoutMs: parsed.timeoutMs,
-    mcpConfig: parsed.mcpConfig,
+    // Absolute, because `start` reads it in the worker, whose directory is the task's.
+    mcpConfig: parsed.mcpConfig ? resolve(parsed.mcpConfig) : undefined,
     includeUserMcp: parsed.includeUserMcp,
     includeWorkspaceMcp: parsed.includeWorkspaceMcp,
     accountModels: parsed.accountModels,
@@ -238,8 +240,11 @@ async function commandRun(argv, ctx) {
   const parsed = parseTaskArgs(argv, "run");
   const text = await resolveTaskText(parsed, ctx.stdin);
   if (!String(text ?? "").trim()) throw new BridgeError(NO_TASK, { kind: "usage" });
-  const store = storeFor(ctx.env);
   const request = buildRequest(parsed, text);
+  // Before anything is recorded: a request that cannot run is not a run. Checked here so `start`
+  // answers at once; the worker checks the same request again when it starts the task.
+  validateRequest(request);
+  const store = storeFor(ctx.env);
   const run = store.create(request);
   request.runId = run.runId;
   request.resumedFromPlan = resumedFromPlan(store, request);
@@ -271,8 +276,9 @@ async function commandStart(argv, ctx) {
   const parsed = parseTaskArgs(argv, "start");
   const text = await resolveTaskText(parsed, ctx.stdin);
   if (!String(text ?? "").trim()) throw new BridgeError(NO_TASK, { kind: "usage" });
-  const store = storeFor(ctx.env);
   const request = buildRequest(parsed, text);
+  validateRequest(request); // as in `run`: a bad request is answered here and leaves no record
+  const store = storeFor(ctx.env);
   const run = store.create(request);
   const logFd = openSync(store.path(run.runId, "worker.log"), "a", 0o600);
   const child = spawn(process.execPath, [WORKER, run.runId], {

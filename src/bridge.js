@@ -163,7 +163,11 @@ export function withoutCredentials(message) {
   return { ...message, result: { ...message.result, requestAuth: "<redacted>" } };
 }
 
-function validateRequest(request) {
+/**
+ * Checks a request the way a task will, before anything is started or recorded. `executeTask`
+ * runs it too, for callers of the library.
+ */
+export function validateRequest(request) {
   if (!String(request.text ?? "").trim()) {
     throw new BridgeError("No task text given. Pass it as an argument, with --file <path>, or pipe it on stdin with `-`.", { kind: "usage" });
   }

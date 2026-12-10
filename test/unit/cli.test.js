@@ -414,6 +414,46 @@ test("stop still stops the worker of a run that is running", { timeout: 20_000 }
   assert.equal(store.readStatus(runId).state, "stopped");
 });
 
+test("status, wait and stop see the process of a run that `run` started", { timeout: 20_000 }, async (t) => {
+  const io = sandbox(t);
+  const v2 = join(io.root, "zcode-home", ".zcode", "v2");
+  mkdirSync(v2, { recursive: true });
+  writeFileSync(join(v2, "zcode-builtin.json"), "{}\n");
+  writeFileSync(join(v2, "provider_config.json"), "{}\n");
+  const env = {
+    ...io.env,
+    ZCODE_CLI_ENTRY: FAKE_AGENT,
+    ZCODE_DATA_BASE_DIR: join(io.root, "zcode-home"),
+    ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: join(v2, "zcode-builtin.json"),
+    ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: join(v2, "provider_config.json"),
+  };
+  // `run` is this very process, as it is another terminal's process for a real caller.
+  const title = process.title;
+  t.after(() => {
+    process.title = title;
+  });
+  const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
+  const ended = main(["run", "hold the turn", "--cwd", io.root, "--quiet", "--compact"], { ...io, env });
+  let runId;
+  for (let wait = 0; wait < 200 && store.readStatus((runId = store.latest()))?.state !== "running"; wait += 1) {
+    await new Promise((settle) => setTimeout(settle, 50));
+  }
+  assert.equal(store.readStatus(runId).state, "running");
+
+  io.output.stdout = "";
+  await main(["status", runId], io);
+  assert.equal(json(io).alive, true);
+
+  io.output.stdout = "";
+  assert.equal(await main(["wait", runId, "--timeout", "1"], io), 4, "wait waits for it instead of calling it lost");
+  assert.equal(store.readStatus(runId).state, "running", "and the record is left alone");
+
+  io.output.stdout = "";
+  assert.equal(await main(["stop", runId], io), 5);
+  assert.equal(json(io).state, "stopped");
+  assert.equal(await ended, 5);
+});
+
 test("stop says so when the worker died on the stop signal before it wrote a result", { timeout: 20_000 }, async (t) => {
   const io = sandbox(t);
   const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });

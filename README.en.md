@@ -108,7 +108,7 @@ Seven rules for an agent:
 | `wait [runId] [--timeout S]` | Waits for a background task and prints the result. Without a runId it takes the latest run |
 | `status [runId]` | The current state and the latest progress. A finished run includes its result |
 | `log [runId] [--follow] [--tail N]` | Shows progress as plain text. `--follow` keeps following |
-| `stop [runId]` | Stops the task, and the agent ends as "cancelled". If the task ended before `stop` arrived, `stop` prints the task's own result and does not relabel it as "stopped". When the background process is already gone, `stop` signals no process, not even one that has taken over its pid |
+| `stop [runId]` | Stops the task, and the agent ends as "cancelled". If the task ended before `stop` arrived, `stop` prints the task's own result and does not relabel it as "stopped". When the process that ran the task is already gone, `stop` signals no process, not even one that has taken over its pid |
 | `list [--limit N]` | Recent runs, newest first |
 | `show [runId]` | The result and the full transcript, with the input and output of every tool call |
 | `sessions [--cwd DIR] [--limit N]` | Sessions that exist in ZCode, to find the id for `--session` |
@@ -344,7 +344,7 @@ The complete list of 17, with what was measured for each, is in [docs/troublesho
 - A simple task costs about 30,000 to 80,000 tokens per turn, nearly all of it the system prompt as a cache hit. A task that starts subagents costs far more.
 - The wait for background tasks has no upper limit, and it ends with a quiet window of 2.5 s. What was measured is one level of delegation and one complete arena run. The other pstack playbooks and delegation across several levels have not run through the bridge.
 - Verified on macOS only. The protocol can change after a ZCode upgrade, so run `doctor` and `npm test` once after one.
-- Three races are known and not fixed. Each was reproduced on the real code. See [docs/troubleshooting.md](docs/troubleshooting.md).
+- Two races are known and not fixed. Each was reproduced on the real code. See [docs/troubleshooting.md](docs/troubleshooting.md).
 
 ## Troubleshooting
 

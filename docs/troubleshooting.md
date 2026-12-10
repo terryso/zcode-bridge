@@ -19,7 +19,7 @@
 
 - 运行记录默认保留 14 天，之后在下一条读写运行记录的命令（`run`、`start`、`wait`、`status`、`log`、`stop`、`list`、`show`）运行时清理（`ZCODE_BRIDGE_RETENTION_DAYS`，`0` 关闭）。
 - 目录权限为 `0700`，文件 `0600`。里面有 prompt、工具输入输出，可能包含代码里的敏感内容。
-- 后台进程异常退出（被 kill、机器重启）时，`wait` 会检测到并返回 `worker-lost`。agent 进程在管道断开后会自行终止正在执行的任务。认后台进程看的是它的命令行里有没有 worker 文件和这次运行的 id，不看 pid 是否存活，所以 pid 被别的进程占用时不会认错，`stop` 也不向那个进程发信号。
+- 后台进程异常退出（被 kill、机器重启）时，`wait` 会检测到并返回 `worker-lost`。agent 进程在管道断开后会自行终止正在执行的任务。认跑这次任务的进程，看的是它在 `ps` 里的命令行：`start` 启动的 worker，命令行里有 worker 文件和这次运行的 id；用 `run` 启动的任务，进程拿到 id 后给自己改名，名字里有 id。pid 被别的进程占用时不会认错，`stop` 也不向那个进程发信号。
 - 记录损坏时命令如实报错，退出码 1。`status.json` 读不出一个 JSON 对象时，`status`、`show`、`stop`、`wait` 和 `log --follow` 报错并指出这个文件。状态已是结束而 `result.json` 不在或读不出来时，`wait` 报错返回，不会一直等。
 
 看一次运行：`status <runId>` 看状态和最近的进度，`log <runId>` 看纯文本进度，`show <runId>` 看结果和完整的对话记录。
@@ -71,9 +71,11 @@
 10. 插件钩子可能在任务目录留下文件。例如已安装的 video-agent-kit 插件会在会话启动时于工作目录创建 `.video_agent/`。
 11. 桥接没法列出它自己解析不了的工作区 MCP 声明。桥接只认 `<cwd>/.zcode/config.json`、`<cwd>/zcode.json`、`.agents/mcp.json` 这几个文件。若 ZCode 还从别处读到了工作区声明，那条声明不会被带入，也不会出现在 `warnings` 里。`mcp status` 看到的是 ZCode 自己的完整视图。
 12. 只在 macOS 上验证过。ZCode 升级后协议可能变化，升级后先跑一次 `doctor` 和 `npm test`。
-13. 三个竞态已知未修，由形式化检验发现（编号 F4 到 F6，记录在 `.agents/skills/verify-lifecycle/coverage.json`，不随仓库发布），都已在真实代码上复现：
+13. 两个竞态已知未修，由形式化检验发现（编号 F5、F6，记录在 `.agents/skills/verify-lifecycle/coverage.json`，不随仓库发布），都已在真实代码上复现：
     - 后台进程刚启动、还没把 `pid` 写进 `status.json` 时执行 `stop`，`stop` 会报错退出而后台进程继续跑。经命令行调用很难落进这个窗口：实测 8 次 `start` 后立即 `stop`（两条命令合计约 1.2 秒），`stop` 都拿到了 `pid`。
-    - `wait` 或 `stop` 与后台进程同时写 `result.json` 和 `status.json` 的两种交错：真实结果被错误文档覆盖，或者状态被拉回 `starting`。窗口只有一次文件读写的工夫，只能靠人为交错复现。
+    - `start` 把 `pid` 写回 `status.json` 时，后台进程可能已经写了自己的状态，这一写把它拉回 `starting`。后台进程那时已经跑完的话，状态就停在 `starting`：任务在 `list` 里一直显示启动中，也不会被清理。窗口只有一次文件读写的工夫，只能靠人为交错复现。
+
+    原来的两条（F4）2026-12-11 已修：`wait` 或 `stop` 刚读到"还没有结果"，后台进程恰好写出结果并退出，命令按先前那次读下结论，把错误文档盖在真实结果上。现在 `wait`、`stop` 和 `log --follow` 在探到进程已经不在之后先再读一次结果。这个窗口原先只有一次 `kill(pid, 0)` 的工夫。同一天为了让 `stop` 不向占了 pid 的别的进程发信号，探进程改成读 `ps` 的输出，一次约 10 毫秒，窗口随之变宽：实测后台任务 80 次里 4 次 `wait` 把已完成的结果答成 `worker-lost`，用 `run` 启动的任务 `stop` 12 次，12 次真实结果被盖掉。
 
     原来的第四个（F3）已修：agent 退出后才返回的应答不再写向它，而是丢弃。它曾只在作为库使用、且 `onPermission` 或 `onUserInput` 钩子会等待时出现，会产生一个未处理的 Promise 拒绝。现在读钥匙串要等人点弹窗，命令行的运行也进得去那个窗口，所以一并修了。
 14. 后台任务这一条链，实测过的范围。桥接等到 agent 处理完后台任务的回报才返回，见 [subagents.md](subagents.md)。实测过的是：一个角色代理、单层委派、读一个文件再回报，两种先后顺序都对；以及整套会层层委派的剧本跑完一次，pstack 的 arena，7 轮、6 个子代理、两种模型的候选和一次交叉评审。还没有经桥接跑过的：pstack 的其它剧本（swarm 等）；子代理再派子代理的多层委派（arena 的子代理都不再委派）；子代理启动后在中途失败。实测过的失败是子代理起不来，那次 `Agent` 调用是 `status: "error"`，`output` 里是 ZCode 的错误，所以要看 `toolCalls[]` 和 `response`。子代理失败时结果仍可能是 `ok: true`、退出码 0，因为那一轮是主 agent 在报告。另外两点：等待没有上限，不结束的后台任务会让运行一直等下去；等待以 2.5 秒的安静窗口收尾，之后才开跑的汇报轮不会被等到（实测的间隔是 3 到 8 毫秒）。

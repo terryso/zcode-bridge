@@ -108,7 +108,7 @@ zcode-bridge run "给刚才的改动补一个单元测试" --cwd ~/code/my-repo 
 | `wait [runId] [--timeout S]` | 等后台任务结束并打印结果。省略 runId 表示最近一次 |
 | `status [runId]` | 当前状态和最近的进度。已结束的运行附带结果 |
 | `log [runId] [--follow] [--tail N]` | 以纯文本看进度。`--follow` 持续跟随 |
-| `stop [runId]` | 中止任务，agent 以"已取消"收尾。任务在 `stop` 到达前已经结束的话，`stop` 直接打印任务自己的结果，不会把结果改成"已中止"。后台进程已经不在时，`stop` 不向任何进程发信号，即使它的 pid 已被别的进程占用 |
+| `stop [runId]` | 中止任务，agent 以"已取消"收尾。任务在 `stop` 到达前已经结束的话，`stop` 直接打印任务自己的结果，不会把结果改成"已中止"。跑这次任务的进程已经不在时，`stop` 不向任何进程发信号，即使它的 pid 已被别的进程占用 |
 | `list [--limit N]` | 最近的运行记录，新的在前 |
 | `show [runId]` | 结果和完整的对话记录，含每一步工具调用的输入输出 |
 | `sessions [--cwd DIR] [--limit N]` | ZCode 里已有的会话，用来找 `--session` 的 id |
@@ -344,7 +344,7 @@ agent 的 shell 继承桥接进程的 `PATH`。调用方的环境很干净时（
 - 一轮简单任务约 3 万到 8 万 token，绝大部分是缓存命中的系统提示。会派子代理的任务贵得多。
 - 后台任务的等待没有上限，以 2.5 秒的安静窗口收尾。实测过的范围是单层委派和一次完整的 arena 运行。pstack 的其它剧本和多层委派没有经桥接跑过。
 - 只在 macOS 上验证过。ZCode 升级后协议可能变化，升级后先跑一次 `doctor` 和 `npm test`。
-- 三个竞态已知未修，都已在真实代码上复现，见 [docs/troubleshooting.md](docs/troubleshooting.md)。
+- 两个竞态已知未修，都已在真实代码上复现，见 [docs/troubleshooting.md](docs/troubleshooting.md)。
 
 ## 故障排查
 

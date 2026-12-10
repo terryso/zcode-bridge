@@ -307,6 +307,37 @@ test("stop right after start: a stop that lands before the turn begins is honore
   assert.equal((await bridge(["status", runId])).json().alive, false, "the worker is gone");
 });
 
+test("a task that `run` started in its own process is seen by status and wait, and stopped by stop", opts, async () => {
+  // `run` records its own pid, and that process is not the worker `start` launches. The commands
+  // must tell it from whatever gets its pid later, and must not call the run lost while it goes on.
+  const child = spawn(BIN, withTestCredential(["run", LONG_TASK, "--cwd", WS, "--compact", "--quiet"]), {
+    cwd: WS,
+    env: CLEAN_ENV,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const exited = new Promise((settle) => child.once("close", settle));
+  let runId = null;
+  for (let attempt = 0; attempt < 40 && runId === null; attempt += 1) {
+    const latest = (await bridge(["list", "--limit", "1"])).json().runs[0];
+    if (latest?.state === "running") runId = latest.runId;
+    else await sleep(500);
+  }
+  assert.ok(runId, "the run showed up as running");
+
+  assert.equal((await bridge(["status", runId, "--compact"])).json().alive, true, "status sees the process that `run` started");
+
+  const waited = await bridge(["wait", runId, "--timeout", "1", "--compact"]);
+  assert.equal(waited.code, 4, waited.stderr || waited.stdout);
+  assert.equal(waited.json().error.kind, "timeout", "wait waits for it and does not call it lost");
+  assert.equal((await bridge(["status", runId, "--compact"])).json().state, "running", "and the record was left alone");
+
+  const stopped = await bridge(["stop", runId, "--compact"]);
+  assert.equal(stopped.code, 5, stopped.stderr || stopped.stdout);
+  const result = stopped.json();
+  assert.equal(result.resultType, "cancelled", "the result is the run's own, not a document stop wrote");
+  assert.equal(await exited, 5);
+});
+
 test("run --timeout: a task that runs too long is stopped and reported as a timeout", opts, async () => {
   const run = await bridge(["run", LONG_TASK, "--cwd", WS, "--timeout", "45"]);
   assert.equal(run.code, 4, run.stderr || run.stdout);

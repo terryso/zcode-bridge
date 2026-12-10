@@ -44,7 +44,7 @@ ZCode Helper (ELECTRON_RUN_AS_NODE) zcode.cjs app-server --stdio
 
 `npm run verify:lifecycle` 用 TLC（TLA+）穷举两套模型，一是单个 turn 的生命周期，二是 `start`、`wait`、`stop` 与后台进程对 `status.json`、`result.json` 的并发读写。穷举结果再和 `.agents/skills/verify-lifecycle/coverage.json` 里的记录对比：
 
-- 退出码 `0`：与记录一致。记录里有 3 个已知未修复的问题（F4 到 F6，见 [troubleshooting.md](troubleshooting.md) 的"已知限制"第 13 条），所以输出里有 `BREAKS F4` 到 `F6` 是正常的。
+- 退出码 `0`：与记录一致。记录里有 2 个已知未修复的问题（F5、F6，见 [troubleshooting.md](troubleshooting.md) 的"已知限制"第 13 条），所以输出里有 `BREAKS F5` 和 `F6` 是正常的。
 - 退出码 `1`：出现了记录之外的违规，或者某个已记录的问题不再复现。
 - 退出码 `2`：检验跑不起来。这个检出里没有检验的脚本（克隆下来的仓库就是这样），或者 TLC 或 Java 不可用。检验需要 Java 11 以上，首次运行会下载 `tla2tools.jar` 并校验摘要。
 - 退出码 `3`：被覆盖的源文件自上次记录后改过。先把模型对照代码更新，确认一致后用 `node .agents/skills/verify-lifecycle/scripts/check.mjs --resync` 更新记录。

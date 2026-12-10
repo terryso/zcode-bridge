@@ -366,7 +366,7 @@ ZCODE_BRIDGE_E2E=1 npm run test:e2e   # end to end: starts real ZCode tasks, spe
 npm run verify:lifecycle              # formal check of the lifecycle models, no ZCode start, about 2.5 s
 ```
 
-The scripts and models behind `npm run verify:lifecycle` are under `.agents/skills/verify-lifecycle/`. That directory is not published with the repository, so the command does not work in a clone.
+The scripts and models behind `npm run verify:lifecycle` are under `.agents/skills/verify-lifecycle/`. That directory is not published with the repository. In a clone the command says so and exits with code 2.
 
 What the tests cover, how to read the check, the responsibility of each file, and the conventions of this repository are in [docs/development.md](docs/development.md).
 

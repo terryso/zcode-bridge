@@ -46,10 +46,10 @@ ZCode Helper (ELECTRON_RUN_AS_NODE) zcode.cjs app-server --stdio
 
 - 退出码 `0`：与记录一致。记录里有 3 个已知未修复的问题（F4 到 F6，见 [troubleshooting.md](troubleshooting.md) 的"已知限制"第 13 条），所以输出里有 `BREAKS F4` 到 `F6` 是正常的。
 - 退出码 `1`：出现了记录之外的违规，或者某个已记录的问题不再复现。
-- 退出码 `2`：TLC 或 Java 跑不起来。需要 Java 11 以上。首次运行会下载 `tla2tools.jar` 并校验摘要。
+- 退出码 `2`：检验跑不起来。这个检出里没有检验的脚本（克隆下来的仓库就是这样），或者 TLC 或 Java 不可用。检验需要 Java 11 以上，首次运行会下载 `tla2tools.jar` 并校验摘要。
 - 退出码 `3`：被覆盖的源文件自上次记录后改过。先把模型对照代码更新，确认一致后用 `node .agents/skills/verify-lifecycle/scripts/check.mjs --resync` 更新记录。
 
-怎么读结果、怎么更新模型，见 `.agents/skills/verify-lifecycle/SKILL.md`。脚本、模型和记录都在 `.agents/skills/verify-lifecycle/` 下，这个目录不随仓库发布，所以克隆下来的仓库里这条命令跑不了。
+怎么读结果、怎么更新模型，见 `.agents/skills/verify-lifecycle/SKILL.md`。脚本、模型和记录都在 `.agents/skills/verify-lifecycle/` 下，这个目录不随仓库发布。`package.json` 里的命令先经过 `scripts/verify-lifecycle.mjs`。它在目录存在时把参数、输出和退出码原样转给检验，不存在时打印一句原因，以退出码 2 结束。
 
 改了 turn 的启动、中止、超时、退出处理，或者 `start`、`wait`、`stop` 与后台进程对 `status.json`、`result.json` 的读写之后，跑一次这个检验。跨 `await`、跨进程的读写不能在模型里合并成一步，也不要为了让检验通过而削弱不变量。
 
@@ -74,6 +74,7 @@ ZCode Helper (ELECTRON_RUN_AS_NODE) zcode.cjs app-server --stdio
 | `test/unit/` | 单元测试，不启动 ZCode、不调模型。`bridge.test.js` 用一个讲同一套协议的假 agent（`test/fixtures/fake-agent.mjs`）跑一遍从启动到结果的整个过程；ZCode 的登录库和 BigModel 的应答来自 `test/fixtures/login-store.mjs`，里面没有一样是真的凭据 |
 | `test/e2e/` | 端到端测试 |
 | `.agents/skills/verify-lifecycle/` | 形式化检验（不随仓库发布）：TLA+ 模型、TLC 检查与自检脚本、问题回放脚本、同步记录 `coverage.json`。入口是 `SKILL.md` |
+| `scripts/verify-lifecycle.mjs` | `verify:lifecycle` 的入口。有检验脚本就转过去，没有就说明原因 |
 | `docs/protocol.md` | 协议笔记：时序、反向请求、事件、模式、MCP、源码位置 |
 | `docs/` 下其余文件 | 结果文档、无人值守时的行为、子代理与后台任务、故障排查与已知限制、本页 |
 

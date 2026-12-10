@@ -366,7 +366,7 @@ ZCODE_BRIDGE_E2E=1 npm run test:e2e   # 端到端：真实启动 ZCode 任务，
 npm run verify:lifecycle              # 形式化检验，不启动 ZCode，约 2.5 秒
 ```
 
-`npm run verify:lifecycle` 的脚本和模型在 `.agents/skills/verify-lifecycle/` 下。这个目录不随仓库发布，所以克隆下来的仓库里这条命令跑不了。
+`npm run verify:lifecycle` 的脚本和模型在 `.agents/skills/verify-lifecycle/` 下。这个目录不随仓库发布。克隆下来的仓库里这条命令会说明原因，并以退出码 2 结束。
 
 测试的内容、检验的读法、文件职责和这个仓库的约定见 [docs/development.md](docs/development.md)。
 

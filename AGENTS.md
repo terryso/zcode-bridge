@@ -17,7 +17,7 @@ npm run verify:lifecycle              # 形式化检验：TLC 穷举 turn 与后
 - 单元测试里需要一个会说话的 agent 时，用 `test/fixtures/fake-agent.mjs`（讲同一套 NDJSON 协议，不调模型）。给它加方法，而不是另写一个夹具。
 - 单元测试里需要一个登录过的个人账号时，用 `test/fixtures/login-store.mjs`（按 ZCode 的真实格式密封的凭据库，加上 BigModel 对换令牌请求的应答；里面没有一样是真的凭据）。
 - 端到端测试在干净环境（`PATH=/usr/bin:/bin`、没有桌面端注入的变量）里调用真实的 `bin/zcode-bridge`，这是外部调用方的真实条件，别改成本机 shell 环境。
-- **改了 turn 的启动、中止、超时、退出处理，或 `start` / `wait` / `stop` 与后台进程对 `status.json`、`result.json` 的读写之后，跑 `npm run verify:lifecycle`。** 退出码 `3` 表示被覆盖的源文件自同步记录后改过：先把 `models/*.tla` 对照代码更新（跨 `await`、跨进程的读写不能合并成一步，也不要为了让检验通过而削弱不变量），再跑 `node .agents/skills/verify-lifecycle/scripts/check.mjs --resync`。做法见 `.agents/skills/verify-lifecycle/SKILL.md`（这个目录不随仓库发布，克隆下来的仓库里这条命令跑不了）。
+- **改了 turn 的启动、中止、超时、退出处理，或 `start` / `wait` / `stop` 与后台进程对 `status.json`、`result.json` 的读写之后，跑 `npm run verify:lifecycle`。** 退出码 `3` 表示被覆盖的源文件自同步记录后改过：先把 `models/*.tla` 对照代码更新（跨 `await`、跨进程的读写不能合并成一步，也不要为了让检验通过而削弱不变量），再跑 `node .agents/skills/verify-lifecycle/scripts/check.mjs --resync`。做法见 `.agents/skills/verify-lifecycle/SKILL.md`（这个目录不随仓库发布。克隆下来的仓库里 `npm run verify:lifecycle` 会说明原因并以退出码 2 结束）。
 
 ## 约定
 

@@ -618,6 +618,45 @@ test("the latest run is the one created last, also when two were created inside 
   }
 });
 
+test("a run id of any other shape is a usage error, and nothing outside the registry is read or written for it", async (t) => {
+  const io = sandbox(t);
+  const home = io.env.ZCODE_BRIDGE_HOME;
+  const store = new RunStore({ home });
+  // Where "../outside" leads from the registry: next to its runs directory. The record there is
+  // one that a run id made up with "../" used to reach, and `wait` and `stop` wrote into.
+  const outside = join(home, "outside");
+  mkdirSync(outside, { recursive: true });
+  const outsideStatus = join(outside, "status.json");
+  writeFileSync(outsideStatus, JSON.stringify({ runId: "outside", state: "running", pid: process.pid }));
+  const before = statSync(outsideStatus).mtimeMs;
+  const notAnId = ["../outside", join("20261211-010000-000001", "..", "..", "outside"), "/etc", "..", "latest"];
+  for (const [command, args] of [
+    ...["status", "show", "stop", "wait", "log"].map((name) => [name, notAnId]),
+    ["wait", ["../outside", "--timeout", "1"]],
+  ]) {
+    for (const id of args) {
+      io.output.stdout = "";
+      assert.equal(await main([command, id], io), 2, `${command} ${id}`);
+      assert.equal(json(io).error.kind, "usage", `${command} ${id}`);
+      assert.match(json(io).error.message, /Not a run id/, `${command} ${id}`);
+    }
+  }
+  assert.equal(existsSync(join(outside, "result.json")), false, "no result was written outside the registry");
+  assert.equal(statSync(outsideStatus).mtimeMs, before, "and the record there was not changed");
+
+  // The worker, which takes a run id of its own, refuses one too.
+  const worker = fileURLToPath(new URL("../../src/worker.js", import.meta.url));
+  const started = spawnSync(process.execPath, [worker, "../outside"], { env: io.env, encoding: "utf8" });
+  assert.equal(started.status, 2, started.stderr);
+
+  // Something in the registry that is not a run, such as a .DS_Store, is left out of `list`.
+  writeFileSync(join(home, "runs", ".DS_Store"), "");
+  const run = store.create({ text: "hi", cwd: "/tmp" });
+  io.output.stdout = "";
+  await main(["list"], io);
+  assert.deepEqual(json(io).runs.map((entry) => entry.runId), [run.runId]);
+});
+
 test("every file of a run record is for its owner only", { timeout: 10_000 }, async (t) => {
   const io = sandbox(t);
   const v2 = join(io.root, "zcode-home", ".zcode", "v2");

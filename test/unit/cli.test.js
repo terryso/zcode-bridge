@@ -80,6 +80,58 @@ test("run validates its input before touching ZCode", async (t) => {
   assert.match((await run("text", "--file", "/tmp/x")).document.error.message, /not both/);
 });
 
+test("run and start refuse a bad request the same way, and it is not a run", async (t) => {
+  const io = sandbox(t);
+  const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
+  const file = join(io.root, "a-file");
+  writeFileSync(file, "");
+  const bad = [
+    [["x", "--cwd", "/definitely/not/here"], /not an existing directory/],
+    [["x", "--cwd", file], /not an existing directory/],
+    [["x", "--mode", "turbo"], /Unknown --mode/],
+    [["x", "--permission-policy", "maybe"], /--permission-policy/],
+    [["x", "--model", "no-slash"], /providerId\/modelId/],
+  ];
+  for (const command of ["run", "start"]) {
+    for (const [args, message] of bad) {
+      io.output.stdout = "";
+      assert.equal(await main([command, ...args], { ...io, env: withoutProvider(io.env) }), 2, `${command} ${args.join(" ")}`);
+      assert.match(json(io).error.message, message);
+    }
+  }
+  // A request that cannot run is not something `list` shows or `status` picks as the latest run.
+  assert.deepEqual(store.list(), []);
+});
+
+test("a relative --mcp-config is read from where the caller is, in start as in run", { timeout: 10_000 }, async (t) => {
+  const io = sandbox(t);
+  const v2 = join(io.root, "zcode-home", ".zcode", "v2");
+  mkdirSync(v2, { recursive: true });
+  writeFileSync(join(v2, "zcode-builtin.json"), "{}\n");
+  writeFileSync(join(v2, "provider_config.json"), "{}\n");
+  writeFileSync(join(io.root, "extra-mcp.json"), JSON.stringify({ mcpServers: { "extra-server": { command: "/bin/echo" } } }));
+  const workspace = join(io.root, "ws");
+  mkdirSync(workspace);
+  const env = {
+    ...io.env,
+    ZCODE_CLI_ENTRY: FAKE_AGENT,
+    ZCODE_DATA_BASE_DIR: join(io.root, "zcode-home"),
+    ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: join(v2, "zcode-builtin.json"),
+    ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: join(v2, "provider_config.json"),
+  };
+  const here = process.cwd();
+  t.after(() => process.chdir(here));
+  process.chdir(io.root);
+
+  io.output.stdout = "";
+  assert.equal(await main(["start", "hello", "--cwd", workspace, "--mcp-config", "extra-mcp.json", "--no-user-mcp", "--quiet"], { ...io, env }), 0);
+  const { runId } = json(io);
+  assert.equal(new RunStore({ home: io.env.ZCODE_BRIDGE_HOME }).readRequest(runId).mcpConfig, join(io.root, "extra-mcp.json"));
+  io.output.stdout = "";
+  assert.equal(await main(["wait", runId, "--compact"], { ...io, env }), 0);
+  assert.ok(json(io).mcpServers.includes("user:extra-server"), "the worker, whose directory is the task's, found the file");
+});
+
 test("an environment problem is reported once, with the fix, and recorded as a failed run", async (t) => {
   const io = sandbox(t);
   const code = await main(["run", "list the files"], { ...io, env: withoutProvider(io.env) });

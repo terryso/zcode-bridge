@@ -583,21 +583,40 @@ export function retryWarnings(retries = []) {
 const LISTED_HOOKS = 8;
 const HOOK_TRUST_HINT =
   "ZCode runs a project's hooks only once their declaration is trusted: see ZCode's own \"zcode hooks trust\" command, then start a new session.";
+/**
+ * Reasons ZCode gives for not running a workspace hook that end once someone trusts the
+ * declaration (read from ZCode 4.2.0's source: workspace-hook-runtime-admission.ts,
+ * workspace-hook-review-flow.ts). Only workspace_hooks_pending_trust was seen on the wire
+ * (2026-12-11). The others are listed so that the trust hint is not given for a hook that trust
+ * would not fix: one forbidden by a policy, one whose hooks are switched off, one whose script is
+ * gone. Those get HOOK_ZCODES_DECISION.
+ */
+const WAITING_FOR_TRUST = new Set([
+  "workspace_hooks_pending_trust",
+  "workspace_hooks_blocked_untrusted",
+  "workspace_hooks_interaction_timeout",
+  "workspace_hooks_review_superseded",
+  "workspace_hooks_snapshot_mismatch",
+  "workspace_hooks_revoked",
+]);
+const HOOK_ZCODES_DECISION = "That was ZCode's decision, for the reason in brackets; the bridge has no part in it.";
 
 /**
- * One `warnings` entry for the hooks of the workspace ZCode did not run, because nobody has
- * trusted the declaration they come from. The turn goes on without them: measured on ZCode 4.2.0,
- * the exit code was 0 and nothing else in the result said that a hook had been left out. The
- * entry names each hook with its event and its file, and how often it was left out. The hint's
- * commands and its advice to start a new session come from ZCode's usage doc for `zcode hooks
- * trust`; the bridge has not run them.
+ * One `warnings` entry for the hooks of the workspace ZCode did not run. Usually that is because
+ * nobody has trusted the declaration they come from; the reason code in brackets is ZCode's own.
+ * The turn goes on without them: measured on ZCode 4.2.0, the exit code was 0 and nothing else in
+ * the result said that a hook had been left out. The entry names each hook with its event and its
+ * file, and how often it was left out. The trust hint is given only when every reason is one that
+ * trust ends. Its commands and its advice to start a new session come from ZCode's usage doc for
+ * `zcode hooks trust`; the bridge has not run them.
  */
 export function hookWarnings(skipped = []) {
   if (skipped.length === 0) return [];
+  const hint = skipped.every((hook) => WAITING_FOR_TRUST.has(hook.reason)) ? HOOK_TRUST_HINT : HOOK_ZCODES_DECISION;
   const [only] = skipped;
   if (skipped.length === 1) {
     const times = only.count > 1 ? ` It was left out ${only.count} times.` : "";
-    return [`${skippedHookNotice(only)}${times} The task went on without the hook. ${HOOK_TRUST_HINT}`];
+    return [`${skippedHookNotice(only)}${times} The task went on without the hook. ${hint}`];
   }
   const reasons = [...new Set(skipped.map((hook) => hook.reason).filter(Boolean))];
   const listed = skipped
@@ -606,7 +625,7 @@ export function hookWarnings(skipped = []) {
   const rest = skipped.length - LISTED_HOOKS;
   return [
     `ZCode did not run ${skipped.length} hooks declared in this project${reasons.length ? ` (${reasons.join(", ")})` : ""}: ` +
-      `${listed.join("; ")}${rest > 0 ? `; and ${rest} more` : ""}. The task went on without them. ${HOOK_TRUST_HINT}`,
+      `${listed.join("; ")}${rest > 0 ? `; and ${rest} more` : ""}. The task went on without them. ${hint}`,
   ];
 }
 

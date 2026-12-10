@@ -85,7 +85,9 @@ export function isProcessAlive(pid) {
 /**
  * The command line of `pid` as the system reports it, or null when there is no such process.
  * A pid alone does not say which process it is, so the commands read this before they conclude
- * anything about a run's worker (see `workerAlive` in src/cli.js).
+ * anything about a run's worker (see `ownerAlive` in src/cli.js). It is `/bin/ps` that is run:
+ * where that file does not exist, every command that looks at a live run fails (read from this
+ * code; no such system was at hand to try it).
  */
 export function processArgs(pid) {
   const result = spawnSync("/bin/ps", ["-o", "args=", "-p", String(pid)], { encoding: "utf8" });

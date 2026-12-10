@@ -7,6 +7,7 @@ import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { main, HELP } from "../../src/cli.js";
 import { RunStore } from "../../src/runs.js";
+import { API_KEY, STORE_KEY, writeStore } from "../fixtures/login-store.mjs";
 
 const FAKE_AGENT = fileURLToPath(new URL("../fixtures/fake-agent.mjs", import.meta.url));
 
@@ -157,6 +158,70 @@ test("a new run defaults to guarded, a continued session keeps its mode unless -
   await main(["run", "x", "--no-account-models"], ioWithEnv);
   assert.equal(requestOf().accountModels, false, "off only when asked");
   assert.match(HELP, /--no-account-models +Do not make account:<plan>\/<model> ids available \(default: on\)/);
+  assert.match(HELP, /--credential <which> +auto \| login \| api-key — which quota account-plan requests spend/);
+
+  io.output.stdout = "";
+  for (const which of ["login", "api-key"]) {
+    await main(["run", "x", "--credential", which], ioWithEnv);
+    assert.equal(requestOf().credential, which);
+    io.output.stdout = "";
+  }
+  await main(["run", "x"], ioWithEnv);
+  assert.equal(requestOf().credential, undefined, "not asked for: the task's own default, auto");
+  for (const which of ["both", "Auto", ""]) {
+    io.output.stdout = "";
+    assert.equal(await main(["run", "x", "--credential", which], ioWithEnv), 2, JSON.stringify(which));
+    assert.equal(json(io).error.kind, "usage");
+    assert.equal(json(io).error.message, `Unknown --credential "${which}". Expected one of: auto, login, api-key`);
+  }
+});
+
+test("doctor says which credentials a task can spend, and asks the Keychain only whether it holds the entry", { timeout: 10_000 }, async (t) => {
+  const io = sandbox(t);
+  // A throwaway ZCode data dir and the fake agent: doctor runs offline with --no-probe.
+  const v2 = join(io.root, "zcode-home", ".zcode", "v2");
+  mkdirSync(v2, { recursive: true });
+  const builtin = join(v2, "zcode-builtin.json");
+  const personal = join(v2, "provider_config.json");
+  writeFileSync(builtin, "{}\n");
+  writeFileSync(personal, "{}\n");
+  const env = {
+    ...io.env,
+    ZCODE_CLI_ENTRY: FAKE_AGENT,
+    ZCODE_DATA_BASE_DIR: join(io.root, "zcode-home"),
+    ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: builtin,
+    ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: personal,
+  };
+  const accountModels = async () => {
+    io.output.stdout = "";
+    await main(["doctor", "--no-probe"], { ...io, env });
+    return json(io).provider.accountModels;
+  };
+
+  assert.deepEqual(await accountModels(), {
+    enabled: false,
+    reason: `neither a bigmodel-api key in the personal provider config, nor a ZCode login in ${join(v2, "credentials.json")}`,
+  });
+
+  // A login store, and nothing readable in it yet: that is for a task to find out, with the Keychain.
+  const store = writeStore(v2, {});
+  const noKeychainEntry = process.platform === "darwin" ? false : null; // this store has none; elsewhere there is no Keychain
+  assert.deepEqual(await accountModels(), {
+    enabled: true,
+    provider: "account:bigmodel-individual-coding-plan",
+    credentials: { login: { store, keychainItem: noKeychainEntry }, "api-key": null },
+  });
+
+  writeFileSync(
+    personal,
+    JSON.stringify({
+      config: { providerConfigRules: { providerRules: [{ providerId: "bigmodel-api", config: { access: { type: "zhipu-coding-plan-api-key", apiKey: API_KEY } } }] } },
+    }),
+  );
+  const both = await accountModels();
+  assert.deepEqual(both.credentials["api-key"], { from: "bigmodel-api in the personal provider config" });
+  assert.equal(io.output.stdout.includes(API_KEY), false, "says where the key is, never what it is");
+  assert.equal(io.output.stdout.includes(STORE_KEY.toString("base64url")), false);
 });
 
 test("the mcp command validates its arguments before starting anything", async (t) => {

@@ -10,14 +10,27 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BRIDGE_ENV } from "../../src/env.js";
-import { changeMcpTrust, executeTask, fetchMcpStatus, resumedFromPlan, retryWarnings, startAgent } from "../../src/bridge.js";
-import { RunStore } from "../../src/runs.js";
-import { createReporter } from "../../src/reporter.js";
+import {
+  QUOTA_CONTINUE_PROMPT,
+  changeMcpTrust,
+  executeTask,
+  fetchMcpStatus,
+  mergeAttempts,
+  quotaFailure,
+  resumedFromPlan,
+  retryWarnings,
+  startAgent,
+} from "../../src/bridge.js";
+import { RunStore, bridgeHome } from "../../src/runs.js";
+import { createReporter, describeEvent } from "../../src/reporter.js";
 import { EMPTY_LIST_PLACEHOLDER } from "../../src/mcp.js";
 import { PLAN_MCP_DENY_REASON } from "../../src/host.js";
 import { EXIT } from "../../src/result.js";
 import { openSession, runTurn, workspaceRef } from "../../src/session.js";
 import { HOST_REQUEST } from "../../src/protocol.js";
+import { createLocationCache } from "../../src/plan-login.js";
+import { markExhausted, readQuotaState } from "../../src/quota.js";
+import { OTHER_KEY, PAT, SECRETS, STORE_KEY, filesUnder, localClock, tokenEndpoint, writeStore } from "../fixtures/login-store.mjs";
 
 const FAKE_AGENT = fileURLToPath(new URL("../fixtures/fake-agent.mjs", import.meta.url));
 const digestOf = (name) => createHash("sha256").update(name).digest("hex");
@@ -52,6 +65,8 @@ function sandbox(t, servers = { ws: RUN_WS }) {
     [BRIDGE_ENV.providerBuiltin]: builtin,
     [BRIDGE_ENV.providerPersonal]: join(home, ".zcode", "v2", "provider_config.json"),
     ZCODE_DATA_BASE_DIR: home,
+    // The bridge's own directory: where it remembers which credential is out of quota.
+    ZCODE_BRIDGE_HOME: join(root, "bridge"),
     FAKE_AGENT_STATE: state,
   };
   return { root, home, repo, env, state };
@@ -60,11 +75,11 @@ function sandbox(t, servers = { ws: RUN_WS }) {
 /** What the fake agent was asked and what it remembers. */
 const agentMemory = (path) => JSON.parse(readFileSync(path, "utf8"));
 
-async function run(sandboxed, request, onEvent = () => {}, signal) {
+async function run(sandboxed, request, onEvent = () => {}, signal, options = {}) {
   return executeTask(
     // A continued session gets no mode unless the test asks for one, exactly like the CLI.
     { text: "use the workspace tool", cwd: sandboxed.repo, ...("mode" in request ? {} : { mode: "yolo" }), ...request },
-    { env: sandboxed.env, onEvent, signal },
+    { env: sandboxed.env, onEvent, signal, ...options },
   );
 }
 
@@ -892,4 +907,459 @@ test("account models: a run that picks its model with --model still has them, an
   assert.deepEqual(result.model, { providerId: "bigmodel-api", modelId: "GLM-5.4", options: { reasoningLevel: "low" } });
   assert.deepEqual(result.warnings, []);
   assert.equal(agentMemory(box.state).headerAnswers[0].hasKey, true, "the credential request was still answered");
+});
+
+// ---- which quota a run spends ---------------------------------------------------------------------
+
+/** The fake agent's reset time for a refused quota (FAKE_AGENT_QUOTA_RESET): 2099-01-01 15:45 in Beijing. */
+const QUOTA_BACK_AT = Date.UTC(2099, 0, 1, 7, 45, 0);
+const quotaEvents = (events) => events.filter(([type]) => type === "quota").map(([, { at, ...data }]) => data);
+/** The `account` events about a credential; the one that says the account state was delivered is left out. */
+const accountEvents = (events) => events.filter(([type, data]) => type === "account" && !data.pushed).map(([, data]) => data);
+/** No secret, in any of these records. */
+function holdsNoSecret(records, where) {
+  for (const record of records) {
+    const text = typeof record === "string" ? record : JSON.stringify(record);
+    for (const secret of SECRETS) {
+      assert.equal(text.includes(secret), false, `${secret.slice(0, 12)}… is in ${where}`);
+    }
+  }
+}
+/** What the bridge itself wrote under a sandbox: its quota note, and the key's location. Empty until there is one. */
+const bridgeFiles = (box) => {
+  try {
+    return filesUnder(bridgeHome(box.env));
+  } catch (error) {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  }
+};
+/** Resolves once `condition` holds; fails the test after five seconds. */
+async function until(condition, what) {
+  const limit = Date.now() + 5_000;
+  while (!condition()) {
+    if (Date.now() > limit) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((settle) => setTimeout(settle, 10));
+  }
+}
+
+/** A ZCode home with a coding plan key (withCodingPlanKey) and a signed-in personal account. */
+function withBothCredentials(box) {
+  withCodingPlanKey(box);
+  return writeStore(join(box.home, ".zcode", "v2"));
+}
+
+/**
+ * What stands in for the Keychain and for BigModel's login API during a run: the store is read
+ * with `key`, or not at all when the Keychain answers `reason`, and every request for a token is
+ * answered from the fixture. `clock` is the bridge's own; a test that freezes time passes it as
+ * `io.now`.
+ */
+function loginStandins(root, { key = STORE_KEY, reason = null } = {}) {
+  const api = tokenEndpoint();
+  let keychainReads = 0;
+  const clock = { at: Date.now() };
+  const io = {
+    readSealingKey: async () => {
+      keychainReads += 1;
+      return reason ? { key: null, reason } : { key, reason: null };
+    },
+    request: api.request,
+    location: createLocationCache(join(root, "plan-key-location.json")),
+  };
+  return { api, io, clock, keychainReads: () => keychainReads };
+}
+
+test("by default a run spends the personal account's quota: a short-lived token answers the credential request", async (t) => {
+  const box = sandbox(t, null);
+  withBothCredentials(box);
+  const standins = loginStandins(box.root);
+  const events = [];
+  const result = await run(box, { text: "use an account model" }, (type, data) => events.push([type, data]), undefined, { io: standins.io });
+
+  assert.deepEqual([result.state, result.credentialSources, result.warnings], ["completed", ["login"], []], "the default way needs no warning");
+  assert.deepEqual(agentMemory(box.state).headerAnswers, [{ headersApplied: true, hasKey: true }]);
+  assert.deepEqual(accountEvents(events), [{ answered: true, providerId: ACCOUNT, source: "login" }]);
+  assert.deepEqual([standins.keychainReads(), standins.api.mints()], [1, 1]);
+  holdsNoSecret([result, events, agentMemory(box.state)], "the result, the events or what the agent remembers");
+  holdsNoSecret(bridgeFiles(box), "a file the bridge wrote"); // ZCode's own files hold ZCode's own key: not the bridge's doing
+  assert.deepEqual(readQuotaState(bridgeHome(box.env)), {});
+});
+
+test("the personal account's quota is used up: the run goes on with the API key, and the prompt is sent again in the same session", async (t) => {
+  const box = sandbox(t, null);
+  withBothCredentials(box);
+  box.env.FAKE_AGENT_QUOTA_ON = PAT; // every request made with the token is refused
+  const standins = loginStandins(box.root);
+  const events = [];
+  const result = await run(box, { text: "use an account model" }, (type, data) => events.push([type, data]), undefined, { io: standins.io });
+  const memory = agentMemory(box.state);
+
+  assert.deepEqual(
+    [result.state, result.resultType, result.exitCode, result.turnCount, result.credentialSources, result.response],
+    ["completed", "success", EXIT.completed, 2, ["login", "api-key"], "fake answer"],
+  );
+  assert.deepEqual(memory.prompts, ["use an account model", "use an account model"], "nothing had been done: the prompt again, not a request to continue");
+  assert.equal(memory.creates.length, 1, "in the session the first attempt ran in");
+  assert.deepEqual(memory.headerAnswers, [{ headersApplied: true, hasKey: true }, { headersApplied: true, hasKey: true }]);
+  assert.deepEqual(quotaEvents(events), [{ phase: "switched", from: "login", source: "login", code: "1308", until: QUOTA_BACK_AT, to: "api-key" }]);
+  assert.deepEqual(result.warnings, [
+    `ZCode refused a model request with error 1308: the personal account's quota is exhausted until ${localClock(QUOTA_BACK_AT)}. ` +
+      "The run went on with the coding plan API key.",
+  ]);
+  // Remembered for the next run: the source, the time, the code.
+  const state = readQuotaState(bridgeHome(box.env));
+  assert.deepEqual(Object.keys(state), ["login"]);
+  assert.deepEqual([state.login.exhaustedUntil, state.login.code], ["2099-01-01T07:45:00.000Z", "1308"]);
+  assert.ok(Number.isFinite(Date.parse(state.login.at)));
+  holdsNoSecret([result, events, memory, ...bridgeFiles(box)], "a record, or a file the bridge wrote after the switch");
+});
+
+test("with every credential refused the run fails with ZCode's own error, after trying each once", async (t) => {
+  const box = sandbox(t, null);
+  withBothCredentials(box);
+  box.env.FAKE_AGENT_QUOTA_ON = `${PAT},${KEY}`; // the token and the API key
+  const standins = loginStandins(box.root);
+  const events = [];
+  const result = await run(box, { text: "use an account model" }, (type, data) => events.push([type, data]), undefined, { io: standins.io });
+
+  assert.deepEqual([result.state, result.exitCode, result.turnCount, result.credentialSources], ["failed", EXIT.taskFailed, 2, ["login", "api-key"]]);
+  assert.deepEqual([result.error.code, result.error.message], ["1308", "[1308][已达到 5 小时的使用上限。您的限额将在 2099-01-01 15:45:00 重置。][202612101520375fdacd98d72945ec]"]);
+  assert.deepEqual(
+    quotaEvents(events).map(({ phase, source, to }) => [phase, source, to]),
+    [["switched", "login", "api-key"], ["exhausted", "api-key", null]],
+    "said once each: the refusal reaches the bridge twice, in telemetry and when the turn ends",
+  );
+  const back = localClock(QUOTA_BACK_AT);
+  assert.deepEqual(result.warnings, [
+    `ZCode refused a model request with error 1308: the personal account's quota is exhausted until ${back}. The run went on with the coding plan API key.`,
+    `Every credential is out of quota: the personal account until ${back}, the coding plan API key until ${back}. A run started before then fails the same way.`,
+  ]);
+
+  // A run started before the quota comes back: the first credential gets to say so itself — the
+  // note may be stale — and there is nothing to send the prompt again on.
+  const later = [];
+  const again = await run(box, { text: "use an account model" }, (type, data) => later.push([type, data]), undefined, { io: standins.io });
+  assert.deepEqual([again.state, again.turnCount, again.credentialSources], ["failed", 1, ["login"]]);
+  assert.deepEqual(
+    quotaEvents(later).map(({ phase, source, to }) => [phase, source, to]),
+    [["exhausted", "login", null]],
+  );
+  assert.deepEqual(again.warnings, [result.warnings[1]]);
+});
+
+test("a later run, before the quota comes back, starts on the API key and says why", async (t) => {
+  const box = sandbox(t, null);
+  withBothCredentials(box);
+  const until = Date.now() + 3_600_000;
+  markExhausted(bridgeHome(box.env), "login", { until, code: "1308" });
+  const standins = loginStandins(box.root);
+  const events = [];
+  const result = await run(box, { text: "use an account model" }, (type, data) => events.push([type, data]), undefined, { io: standins.io });
+
+  assert.deepEqual([result.state, result.turnCount, result.credentialSources], ["completed", 1, ["api-key"]], "no turn is lost to a refusal first");
+  assert.deepEqual([standins.keychainReads(), standins.api.mints()], [0, 0], "the account is not asked at all before its time");
+  assert.deepEqual(quotaEvents(events), [{ phase: "skipped", source: "login", until, to: "api-key" }]);
+  assert.deepEqual(result.warnings, [
+    `This run did not start on the personal account: an earlier run found its quota exhausted until ${localClock(until)}, ` +
+      "so it used the coding plan API key instead.",
+  ]);
+});
+
+test("a subagent's request refused for quota switches the credential while the run is on; nothing is sent again", async (t) => {
+  const box = sandbox(t, null);
+  withBothCredentials(box);
+  box.env.FAKE_AGENT_QUOTA_ON = PAT;
+  const standins = loginStandins(box.root);
+  const events = [];
+  const result = await run(box, { text: "launch a background job that is out of quota" }, (type, data) => events.push([type, data]), undefined, {
+    io: standins.io,
+  });
+
+  assert.deepEqual([result.state, result.turnCount, result.credentialSources, result.response], ["completed", 2, ["login", "api-key"], "background answer"]);
+  assert.deepEqual(agentMemory(box.state).prompts, ["launch a background job that is out of quota"], "the session's own turn did not fail: the prompt is not sent again");
+  assert.equal(result.subagentUsage, null, "the subagent's request was refused, so it used nothing");
+  assert.deepEqual(quotaEvents(events), [
+    { phase: "switched", from: "login", source: "login", code: "1308", until: QUOTA_BACK_AT, to: "api-key", agentType: "fake-worker" },
+  ]);
+  assert.deepEqual(result.warnings, [
+    `ZCode refused a model request with error 1308: the personal account's quota is exhausted until ${localClock(QUOTA_BACK_AT)}. ` +
+      "The run went on with the coding plan API key.",
+  ]);
+
+  // Asked for the personal account alone, the run fails when its own next request is refused.
+  const alone = sandbox(t, null);
+  withBothCredentials(alone);
+  alone.env.FAKE_AGENT_QUOTA_ON = PAT;
+  const aloneStandins = loginStandins(alone.root);
+  const failed = await run(alone, { text: "launch a background job that is out of quota", credential: "login" }, undefined, undefined, { io: aloneStandins.io });
+  assert.deepEqual([failed.state, failed.error.code, failed.credentialSources, agentMemory(alone.state).prompts.length], ["failed", "1308", ["login"], 1]);
+});
+
+test("a turn that had begun to work when the quota ran out is asked to continue, not to start over", async (t) => {
+  const box = sandbox(t, null);
+  withBothCredentials(box);
+  Object.assign(box.env, { FAKE_AGENT_QUOTA_ON: PAT, FAKE_AGENT_TOOL_BEFORE: "1" });
+  const events = [];
+  const result = await run(box, { text: "use an account model" }, (type, data) => events.push([type, data]), undefined, { io: loginStandins(box.root).io });
+
+  assert.deepEqual([result.state, result.turnCount, result.credentialSources], ["completed", 2, ["login", "api-key"]]);
+  assert.deepEqual(agentMemory(box.state).prompts, ["use an account model", QUOTA_CONTINUE_PROMPT]);
+  assert.deepEqual(
+    result.toolCalls.map(({ tool, toolCallId }) => [tool, toolCallId]),
+    [["Read", "call_before"]],
+    "what the first attempt did is part of the run, and is not done a second time",
+  );
+});
+
+test("a quota failure after the run's time ran out is not tried on the other credential", async (t) => {
+  const box = sandbox(t, null);
+  withBothCredentials(box);
+  box.env.FAKE_AGENT_QUOTA_ON = PAT;
+  const standins = loginStandins(box.root);
+  // The bridge's clock: it jumps two minutes ahead the moment the refusal is dealt with, past the
+  // run's one minute.
+  const io = { ...standins.io, now: () => standins.clock.at };
+  const result = await run(
+    box,
+    { text: "use an account model", timeoutMs: 60_000 },
+    (type) => {
+      if (type === "quota") standins.clock.at += 120_000;
+    },
+    undefined,
+    { io },
+  );
+
+  assert.deepEqual([result.state, result.resultType, result.stopReason, result.turnCount, result.credentialSources], ["failed", "failed", null, 1, ["login"]]);
+  assert.deepEqual(result.warnings, [
+    `ZCode refused a model request with error 1308: the personal account's quota is exhausted until ${localClock(QUOTA_BACK_AT)}. ` +
+      "The run ended before a request was made on the coding plan API key.",
+  ]);
+});
+
+test("the Keychain says no: the run goes on with the API key, and the result and the log say why", async (t) => {
+  const box = sandbox(t, null);
+  withBothCredentials(box);
+  const standins = loginStandins(box.root, { reason: "keychain-denied" });
+  const events = [];
+  const result = await run(box, { text: "use an account model" }, (type, data) => events.push([type, data]), undefined, { io: standins.io });
+
+  assert.deepEqual([result.state, result.credentialSources], ["completed", ["api-key"]]);
+  assert.deepEqual(result.warnings, [
+    "The personal account could not be used (macOS did not let zcode-bridge read the key that seals ZCode's credential store), " +
+      "so the run went on with the coding plan API key.",
+  ]);
+  assert.deepEqual(accountEvents(events), [
+    { source: "login", failed: true, reason: "keychain-denied", next: "api-key" },
+    { answered: true, providerId: ACCOUNT, source: "api-key" },
+  ]);
+  assert.deepEqual([standins.keychainReads(), standins.api.mints()], [1, 0], "asked once, then left alone");
+
+  // The Keychain's key is not the one that sealed the store, or a value in the store is damaged:
+  // the same run, in other words — the reason tells the two apart.
+  const otherKey = sandbox(t, null);
+  withBothCredentials(otherKey);
+  const otherResult = await run(otherKey, { text: "use an account model" }, undefined, undefined, { io: loginStandins(otherKey.root, { key: OTHER_KEY }).io });
+  assert.deepEqual([otherResult.state, otherResult.credentialSources], ["completed", ["api-key"]]);
+  assert.deepEqual(otherResult.warnings, [
+    "The personal account could not be used (the key in the macOS Keychain is not the one that sealed ZCode's credential store), " +
+      "so the run went on with the coding plan API key.",
+  ]);
+
+  const damaged = sandbox(t, null);
+  withBothCredentials(damaged);
+  writeFileSync(join(damaged.home, ".zcode", "v2", "credentials.json"), "{not json");
+  const damagedResult = await run(damaged, { text: "use an account model" }, undefined, undefined, { io: loginStandins(damaged.root).io });
+  assert.deepEqual([damagedResult.state, damagedResult.credentialSources], ["completed", ["api-key"]]);
+  assert.deepEqual(damagedResult.warnings, ["The personal account could not be used (ZCode's credential store could not be opened), so the run went on with the coding plan API key."]);
+});
+
+test("a Keychain question still open when the agent goes away is taken back, and nothing is written to the dead agent", { timeout: 15_000 }, async (t) => {
+  const box = sandbox(t, null);
+  withBothCredentials(box);
+  // The Keychain while macOS shows its dialog: it answers only once the question is taken back.
+  let question = null;
+  const standins = loginStandins(box.root);
+  const io = {
+    ...standins.io,
+    readSealingKey: (file, { signal }) =>
+      new Promise((settle) => {
+        question = signal;
+        signal.addEventListener("abort", () => settle({ key: null, reason: "keychain-cancelled" }), { once: true });
+      }),
+  };
+  const controller = new AbortController();
+  const events = [];
+  const running = run(box, { text: "use an account model" }, (type, data) => events.push([type, data]), controller.signal, { io });
+  await until(() => question !== null, "the agent asks for the credential");
+  controller.abort(); // Ctrl-C while the dialog is up
+  const result = await running;
+  await until(() => question.aborted, "the question is taken back once the agent is gone");
+  await new Promise((settle) => setImmediate(settle)); // the answer that was in the making arrives late
+
+  assert.deepEqual([result.state, result.resultType, result.stopReason, result.exitCode], ["stopped", "cancelled", "stopped", EXIT.stopped]);
+  assert.deepEqual([result.credentialSources, result.warnings, accountEvents(events)], [[], [], []], "a run that was stopped neither switched nor failed: nothing to report");
+  assert.deepEqual(agentMemory(box.state).headerAnswers, [], "the agent never got an answer");
+  // Nothing is left unhandled: the test runner would take an unhandled rejection for a failure here
+  // (verify-lifecycle, F3).
+});
+
+test("--credential api-key keeps a run away from the personal account; --credential login has nothing to fall back on", async (t) => {
+  const keyBox = sandbox(t, null);
+  withBothCredentials(keyBox);
+  keyBox.env.FAKE_AGENT_QUOTA_ON = PAT;
+  const untouched = {
+    readSealingKey: async () => {
+      throw new Error("--credential api-key must not read the Keychain");
+    },
+    request: async () => {
+      throw new Error("--credential api-key must not ask BigModel for a token");
+    },
+  };
+  const keyResult = await run(keyBox, { text: "use an account model", credential: "api-key" }, undefined, undefined, { io: untouched });
+  assert.deepEqual([keyResult.state, keyResult.credentialSources, keyResult.warnings], ["completed", ["api-key"], []], "the token's refusal does not touch a run that never uses it");
+
+  const loginBox = sandbox(t, null);
+  withBothCredentials(loginBox);
+  loginBox.env.FAKE_AGENT_QUOTA_ON = PAT;
+  const standins = loginStandins(loginBox.root);
+  const loginResult = await run(loginBox, { text: "use an account model", credential: "login" }, undefined, undefined, { io: standins.io });
+  assert.deepEqual([loginResult.state, loginResult.turnCount, loginResult.credentialSources], ["failed", 1, ["login"]], "nothing to send the prompt again on");
+  assert.deepEqual(loginResult.warnings, [
+    `The personal account's quota is exhausted until ${localClock(QUOTA_BACK_AT)}, and this run was asked for no other credential (--credential login).`,
+  ]);
+
+  for (const credential of ["Auto", "both", ""]) {
+    await assert.rejects(run(sandbox(t, null), { text: "x", credential }), { kind: "usage", message: /--credential/ });
+  }
+});
+
+test("--record-wire leaves the minted token out of the wire dump, like the API key", async (t) => {
+  const box = sandbox(t, null);
+  withBothCredentials(box);
+  const events = [];
+  await run(box, { text: "use an account model", recordWire: true }, (type, data) => events.push([type, data]), undefined, { io: loginStandins(box.root).io });
+  const answers = events.filter(([type, data]) => type === "wire" && data.direction === "out" && data.message?.result?.requestAuth !== undefined);
+  assert.deepEqual(
+    answers.map(([, data]) => data.message.result),
+    [{ headersApplied: true, requestAuth: "<redacted>" }],
+  );
+  holdsNoSecret([events], "the wire events");
+
+  // And out of the dump as the reporter writes it.
+  const lines = [];
+  const reporter = createReporter({ appendWire: (line) => lines.push(line) });
+  await run(box, { text: "use an account model", recordWire: true }, (type, data) => reporter.onEvent(type, data), undefined, {
+    io: loginStandins(box.root).io,
+  });
+  assert.ok(lines.some((line) => line.includes('"requestAuth":"<redacted>"')), "the answer is in the dump, redacted");
+  holdsNoSecret(lines, "the wire dump");
+});
+
+test("the log lines for a credential that was skipped, switched or could not be used", () => {
+  const until = Date.UTC(2026, 11, 10, 7, 45, 0);
+  const back = localClock(until);
+  const lines = [
+    ["quota", { phase: "skipped", source: "login", until, to: "api-key" }],
+    ["quota", { phase: "switched", source: "login", code: "1308", until, to: "api-key" }],
+    ["quota", { phase: "switched", source: "login", code: "1308", until, to: "api-key", agentType: "poteto-worker" }],
+    ["quota", { phase: "exhausted", source: "api-key", code: "1308", until, to: null }],
+    ["account", { source: "login", failed: true, reason: "keychain-denied", next: "api-key" }],
+    ["account", { source: "login", failed: true, reason: "keychain-timeout", next: null }],
+    ["account", { answered: false, providerId: ACCOUNT, mode: "individual-coding-plan", reason: "no_credential_source" }],
+    ["account", { answered: true, providerId: ACCOUNT, source: "login" }],
+  ];
+  assert.deepEqual(
+    lines.map(([type, data]) => describeEvent(type, data)),
+    [
+      `⚠ the personal account's quota was found exhausted until ${back} (by an earlier run) — going on with the coding plan API key`,
+      `⚠ the personal account's quota is exhausted until ${back} (ZCode error 1308) — going on with the coding plan API key`,
+      `⚠ poteto-worker: the personal account's quota is exhausted until ${back} (ZCode error 1308) — going on with the coding plan API key`,
+      `⚠ the API key's quota is exhausted until ${back} (ZCode error 1308) — no other credential is left`,
+      "account models: the personal account could not be used (macOS did not let zcode-bridge read the key that seals ZCode's credential store) — going on with the coding plan API key",
+      "account models: the personal account could not be used (the Keychain question was not answered in time) — no other credential is left",
+      "account models: no credential for account:bigmodel-individual-coding-plan (individual-coding-plan): no credential is configured",
+      null, // delivered and answered are in events.ndjson; they are not news
+    ],
+  );
+});
+
+test("a turn is known to have failed on quota by ZCode's code alone, and not when the caller ended it", () => {
+  const message = "[1308][已达到 5 小时的使用上限。您的限额将在 2099-01-01 15:45:00 重置。][x]";
+  const failed = (over) => ({ resultType: "failed", stopReason: null, error: { code: "1308", message }, ...over });
+  assert.deepEqual(quotaFailure(failed({})), { code: "1308", message, until: Date.UTC(2099, 0, 1, 7, 45, 0) });
+  for (const turn of [
+    failed({ resultType: "success" }),
+    failed({ error: { code: "ECONNRESET", message } }),
+    failed({ error: { code: null, message } }),
+    failed({ error: null }),
+    failed({ stopReason: "timeout" }),
+    failed({ stopReason: "stopped" }),
+    null,
+  ]) {
+    assert.equal(quotaFailure(turn), null);
+  }
+});
+
+test("a run that sent its prompt again is reported as one: the last attempt's result, with what all of them did", () => {
+  const attempt = (over) => ({
+    ok: true,
+    resultType: "success",
+    stopReason: null,
+    response: "fake answer",
+    error: null,
+    sessionId: "sess_1",
+    inputId: "bridge-1",
+    turnId: "turn_1",
+    turnCount: 1,
+    durationMs: 10,
+    usage: { modelRequestCount: 1, inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 15 },
+    subagentUsage: null,
+    toolCalls: [],
+    fileChanges: [],
+    messages: null,
+    modelRetries: [],
+    ...over,
+  });
+  const usage = (modelRequestCount, inputTokens, totalTokens) => ({ modelRequestCount, inputTokens, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens });
+  const first = attempt({
+    ok: false,
+    resultType: "failed",
+    error: { code: "1308", message: "…" },
+    response: "",
+    inputId: "the caller's own",
+    durationMs: 4,
+    usage: null,
+    toolCalls: [{ toolCallId: "c1", tool: "Read" }],
+    fileChanges: [{ path: "a.js", additions: 3, deletions: 1, toolNames: ["Edit"] }],
+    modelRetries: [{ reason: "rate_limited" }],
+  });
+  const second = attempt({
+    turnCount: 2,
+    durationMs: 20,
+    usage: usage(2, 20, 25),
+    toolCalls: [{ toolCallId: "c2", tool: "Bash" }],
+    fileChanges: [
+      { path: "a.js", additions: 1, deletions: 0, toolNames: ["Write"] },
+      { path: "b.js", additions: 7, deletions: 2, toolNames: ["Edit"] },
+    ],
+  });
+  const third = attempt({ turnCount: 1, durationMs: 5, usage: usage(1, 7, 9), subagentUsage: usage(3, 100, 120) });
+
+  const merged = mergeAttempts([first, second, third]);
+  assert.deepEqual([merged.ok, merged.resultType, merged.inputId, merged.turnId, merged.response, merged.error], [true, "success", "bridge-1", "turn_1", "fake answer", null], "the last attempt's");
+  assert.deepEqual([merged.turnCount, merged.durationMs], [4, 29]);
+  // What only the attempts that ran cost; the refused one reported no use and adds nothing.
+  assert.deepEqual(merged.usage, { modelRequestCount: 3, inputTokens: 27, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 34 });
+  assert.deepEqual(merged.subagentUsage, usage(3, 100, 120));
+  assert.deepEqual(merged.toolCalls.map(({ toolCallId }) => toolCallId), ["c1", "c2"]);
+  assert.deepEqual(merged.fileChanges, [
+    { path: "a.js", additions: 4, deletions: 1, toolNames: ["Edit", "Write"] },
+    { path: "b.js", additions: 7, deletions: 2, toolNames: ["Edit"] },
+  ]);
+  assert.deepEqual(merged.modelRetries, [{ reason: "rate_limited" }]);
+
+  assert.equal(mergeAttempts([second]), second, "one attempt is the report");
+  assert.equal(mergeAttempts([]), undefined);
+  assert.equal(mergeAttempts([first, undefined]).inputId, "the caller's own", "a turn that never came back is left out");
 });

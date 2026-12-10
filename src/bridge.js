@@ -9,8 +9,10 @@ import {
   isDirectory,
 } from "./env.js";
 import {
+  CREDENTIAL_CHOICES,
   accountModelsNotice,
-  createRuntimeHeadersHandler,
+  createCredentialPool,
+  credentialWarnings,
   enableAccountModels,
   loadAccountModels,
 } from "./account.js";
@@ -25,8 +27,28 @@ import {
 import { createHostHandlers, PERMISSION_POLICIES, permissionWarnings } from "./host.js";
 import { BridgeError, ZCodeClient } from "./protocol.js";
 import { describeRetryCause } from "./reporter.js";
+import { quotaResetTime } from "./quota.js";
 import { MODES, listSessions, openSession, parseModelSelection, runTurn, transcriptFromMessages } from "./session.js";
 import { RESULT_SCHEMA, classifyOutcome } from "./result.js";
+import { bridgeHome } from "./runs.js";
+
+/**
+ * The error codes with which ZCode says a plan's quota is used up. 1308 is the 5-hour limit of a
+ * coding plan, with the reset time in the message (measured on ZCode 0.18.4: the model request
+ * fails with HTTP 429, `retryable: false`, and the turn ends `turn.failed`).
+ */
+const QUOTA_ERROR_CODES = new Set(["1308"]);
+
+/**
+ * What the agent is told when its turn stopped on a quota failure after it had begun to work.
+ * Sent as a prompt of the run, so the agent finds its earlier turns in the session and goes on
+ * from there instead of starting the task over.
+ */
+export const QUOTA_CONTINUE_PROMPT =
+  "[zcode-bridge] The previous turn stopped because the quota of the credential in use was used up " +
+  "(ZCode error 1308). Another credential is in use now. Continue the task from where it stopped: " +
+  "check what was already done, do not redo work that is finished, and end with the answer you " +
+  "would have given.";
 
 /** Human-readable problems that stop a task before the agent is started. */
 export function environmentProblems(environment) {
@@ -53,7 +75,7 @@ export function environmentProblems(environment) {
 /** Resolves everything a session needs and spawns the agent. Caller must `client.close()`. */
 export function startAgent(
   request = {},
-  { env = process.env, home = homedir(), onEvent = () => {} } = {},
+  { env = process.env, home = homedir(), onEvent = () => {}, io = {} } = {},
 ) {
   const environment = inspectEnvironment({ env, home });
   const problems = environmentProblems(environment);
@@ -73,11 +95,27 @@ export function startAgent(
   });
   for (const note of mcp.notes) onEvent("warning", { message: note });
 
-  // Only a task asks for account models; the read-only commands never touch the stored key.
+  // Only a task asks for account models; the read-only commands never go near a credential.
+  // `credentials` answers the agent's credential requests (src/account.js); `io` stands in for the
+  // Keychain, the token endpoint and the clock in the tests.
   const account =
     request.accountModels === true
-      ? loadAccountModels({ personal: environment.provider.personal, builtin: environment.provider.builtin })
+      ? loadAccountModels({ personal: environment.provider.personal, builtin: environment.provider.builtin, env, home })
       : null;
+  // A question put to the Keychain can wait two minutes for a person (src/plan-login.js). Once the
+  // agent is gone — the run is over, or the agent crashed — nobody waits for the answer: the
+  // question is taken back, and with it the `security` process that would keep this one alive.
+  const keychainWait = new AbortController();
+  const credentials = account
+    ? createCredentialPool(account, {
+        credential: request.credential,
+        onEvent,
+        env,
+        home: bridgeHome(env),
+        appVersion: environment.app?.version,
+        io: { ...io, signal: keychainWait.signal },
+      })
+    : null;
   const { handlers, record } = createHostHandlers({
     permissionPolicy: request.permissionPolicy,
     onPermission: request.onPermission,
@@ -92,7 +130,7 @@ export function startAgent(
         scope,
       }),
     replyLanguage: request.replyLanguage !== undefined ? request.replyLanguage : replyLanguage(settings),
-    runtimeHeaders: account ? createRuntimeHeadersHandler(account, { onEvent }) : undefined,
+    runtimeHeaders: credentials ? credentials.answer : undefined,
   });
   const sessionState = { planMode: false };
 
@@ -106,16 +144,18 @@ export function startAgent(
     onStderrLine: (line) => onEvent("agent.stderr", { line }),
     onMessage: request.recordWire ? (direction, message) => onEvent("wire", { direction, message: withoutCredentials(message) }) : undefined,
   });
+  client.on("exit", () => keychainWait.abort());
   client.on("reverseRequest", (message) => {
     if (!handlers[message.method]) unsupportedHostRequests.add(message.method);
   });
   client.start();
-  return { client, environment, settings, mcp, record, sessionState, unsupportedHostRequests, account };
+  return { client, environment, settings, mcp, record, sessionState, unsupportedHostRequests, account, credentials };
 }
 
 /**
- * A frame as `--record-wire` may write it. The answer to a credential request carries the coding
- * plan key, and a wire dump is a debugging file that gets shared: the key is left out of it.
+ * A frame as `--record-wire` may write it. The answer to a credential request carries a
+ * credential — the coding plan key, or the personal account's short-lived token — and a wire dump
+ * is a debugging file that gets shared: it is left out of it.
  */
 export function withoutCredentials(message) {
   const auth = message?.result?.requestAuth;
@@ -136,6 +176,11 @@ function validateRequest(request) {
   if (request.trustWorkspaceMcp === true && request.includeWorkspaceMcp === false) {
     throw new BridgeError("--trust-workspace-mcp and --no-workspace-mcp contradict each other.", { kind: "usage" });
   }
+  if (request.credential !== undefined && !CREDENTIAL_CHOICES.includes(request.credential)) {
+    throw new BridgeError(`Unknown --credential "${request.credential}". Expected one of: ${CREDENTIAL_CHOICES.join(", ")}`, {
+      kind: "usage",
+    });
+  }
   const cwd = resolve(request.cwd ?? process.cwd());
   if (!isDirectory(cwd)) {
     throw new BridgeError(`--cwd "${cwd}" is not an existing directory.`, { kind: "usage" });
@@ -146,6 +191,74 @@ function validateRequest(request) {
     model: request.model ? parseModelSelection(request.model) : undefined,
     // On unless a caller says otherwise; startAgent reads the stored key only for a task.
     accountModels: request.accountModels !== false,
+    credential: request.credential ?? "auto",
+  };
+}
+
+/**
+ * The quota error a turn failed with — its code and when the quota is back — or null. A turn the
+ * caller stopped or that ran out of time is not one: nothing is switched for a run that is over.
+ */
+export function quotaFailure(turn) {
+  const code = turn?.error?.code;
+  if (turn?.resultType !== "failed" || turn.stopReason || !QUOTA_ERROR_CODES.has(String(code))) return null;
+  const message = turn.error.message ?? "";
+  return { code: String(code), message, until: quotaResetTime(message) };
+}
+
+/** Whether a turn that failed did anything before it did: a tool call, a turn of its own, or text. */
+const madeProgress = (turn) =>
+  turn.toolCalls.length > 0 || turn.turnCount > 1 || String(turn.response ?? "").trim() !== "";
+
+/**
+ * One report for a run that sent its prompt again after a quota failure (see executeTask): the
+ * last attempt's, with what the earlier attempts did added. Tool calls and file changes are
+ * listed in order — ZCode reports a turn's file changes per turn (measured 2026-12-10) — and the
+ * turn count, the duration and the use are summed.
+ */
+export function mergeAttempts(attempts) {
+  const all = attempts.flatMap((turn) => (turn ? [turn] : []));
+  const last = all.at(-1);
+  if (all.length < 2) return last;
+  const numeric = (pick) => {
+    const values = all.map(pick).filter((value) => typeof value === "number" && Number.isFinite(value));
+    return values.length ? values.reduce((total, value) => total + value, 0) : null;
+  };
+  const usage = (pick) => {
+    if (!all.some((turn) => pick(turn) && typeof pick(turn) === "object")) return null;
+    return Object.fromEntries(
+      ["modelRequestCount", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "totalTokens"].map(
+        (field) => [field, numeric((turn) => pick(turn)?.[field])],
+      ),
+    );
+  };
+  const fileChanges = new Map();
+  for (const turn of all) {
+    for (const change of turn.fileChanges ?? []) {
+      const seen = fileChanges.get(change.path);
+      if (seen) {
+        seen.additions += change.additions ?? 0;
+        seen.deletions += change.deletions ?? 0;
+        seen.toolNames = [...new Set([...seen.toolNames, ...(change.toolNames ?? [])])];
+      } else {
+        fileChanges.set(change.path, {
+          ...change,
+          additions: change.additions ?? 0,
+          deletions: change.deletions ?? 0,
+          toolNames: [...(change.toolNames ?? [])],
+        });
+      }
+    }
+  }
+  return {
+    ...last,
+    turnCount: numeric((turn) => turn.turnCount),
+    durationMs: numeric((turn) => turn.durationMs),
+    usage: usage((turn) => turn.usage),
+    subagentUsage: usage((turn) => turn.subagentUsage),
+    toolCalls: all.flatMap((turn) => turn.toolCalls ?? []),
+    fileChanges: [...fileChanges.values()],
+    modelRetries: all.flatMap((turn) => turn.modelRetries ?? []),
   };
 }
 
@@ -232,22 +345,27 @@ async function reviewWorkspaceMcp(client, { cwd, servers, includeWorkspace, trus
  *
  * The run covers every turn the prompt causes. When the agent leaves work in the background (a
  * subagent, a background shell), it reports back in turns of its own; the bridge waits for them,
- * so `response` is the agent's last answer and `turnCount` says how many turns it took.
+ * so `response` is the agent's last answer and `turnCount` says how many turns it took. A turn
+ * that fails because its credential is out of quota is sent again on the run's next credential;
+ * such a turn counts too.
  *
  * `request`: { text, cwd, mode, sessionId, model, thoughtLevel, permissionPolicy, timeoutMs,
  *             mcpConfig, includeUserMcp, includeWorkspaceMcp, trustWorkspaceMcp, memoryEnabled,
- *             replyLanguage, accountModels, recordWire, resumedFromPlan, onPermission, onUserInput, runId }
+ *             replyLanguage, accountModels, credential, recordWire, resumedFromPlan, onPermission,
+ *             onUserInput, runId }
  * `mode` is always honored here — callers decide whether a resumed session's mode may change
  * (see openSession) by omitting `mode` for resumed sessions unless it was set explicitly.
  * `resumedFromPlan` (set by the CLI from its own run records) only adds a warning: it tells the
  * caller that a session last run in plan mode is now continued without plan.
- * `accountModels` (default true) makes `account:<plan>/<model>` ids available from the coding plan
- * key ZCode has stored (src/account.js).
+ * `accountModels` (default true) makes `account:<plan>/<model>` ids available, and `credential`
+ * (default `auto`) says which quota their requests spend: the personal account's, then the coding
+ * plan API key's when the first is out of quota or cannot be used (src/account.js).
+ * `io` (tests only) stands in for the Keychain, the token endpoint and the clock.
  */
-export async function executeTask(request, { env = process.env, home, onEvent = () => {}, signal } = {}) {
+export async function executeTask(request, { env = process.env, home, onEvent = () => {}, signal, io = {} } = {}) {
   const validated = validateRequest(request);
   const events = (type, data) => onEvent(type, data);
-  const started = startAgent(validated, { env, home, onEvent: events });
+  const started = startAgent(validated, { env, home, onEvent: events, io });
   const { client } = started;
   const warnings = [...started.mcp.notes];
 
@@ -311,15 +429,44 @@ export async function executeTask(request, { env = process.env, home, onEvent = 
       warnings.push(message);
       onEvent("warning", { message });
     }
-    turn = await runTurn(client, {
-      sessionId: session.sessionId,
-      cwd: validated.cwd,
-      text: validated.text,
-      inputId: validated.inputId ?? `bridge-${randomUUID()}`,
-      timeoutMs: validated.timeoutMs ?? 0,
-      signal,
-      onEvent: events,
-    });
+    // A turn that fails because its credential is out of quota is sent again on the run's next
+    // credential, in the same session (src/account.js). The first attempt carries the caller's
+    // prompt; one after a turn that had begun to work asks the agent to continue instead.
+    const now = io.now ?? Date.now;
+    const deadline = validated.timeoutMs ? now() + validated.timeoutMs : null;
+    const attempts = [];
+    let text = validated.text;
+    for (;;) {
+      // The timeout bounds the whole run, its attempts together. What is left is measured in the
+      // step that decides whether there is enough of it for another attempt: runTurn reads 0 as
+      // "no limit", so a remainder that has just run out must never reach it as one.
+      const remainingMs = deadline === null ? 0 : deadline - now();
+      if (attempts.length > 0 && deadline !== null && remainingMs <= 0) break;
+      const switches = started.credentials?.switchCount() ?? 0;
+      const attempt = await runTurn(client, {
+        sessionId: session.sessionId,
+        cwd: validated.cwd,
+        text,
+        inputId: attempts.length === 0 && validated.inputId ? validated.inputId : `bridge-${randomUUID()}`,
+        timeoutMs: deadline === null ? 0 : Math.max(1, remainingMs),
+        signal,
+        onEvent: (type, data) => {
+          // ZCode's telemetry says so the moment a request is refused, a subagent's included.
+          if (type === "quota.exhausted") {
+            started.credentials?.exhausted({ ...data, source: started.credentials.sourceOf(data.sessionId) });
+          }
+          events(type, data);
+        },
+      });
+      attempts.push(attempt);
+      const failure = quotaFailure(attempt);
+      if (failure) started.credentials?.exhausted({ ...failure, source: started.credentials.sourceOf(session.sessionId) });
+      // On only when the turn failed on quota and the run has another credential to try it on;
+      // whether its time is still left is what the next round of this loop looks at first.
+      if (!failure || (started.credentials?.switchCount() ?? 0) === switches) break;
+      text = madeProgress(attempt) ? QUOTA_CONTINUE_PROMPT : validated.text;
+    }
+    turn = mergeAttempts(attempts);
   } catch (error) {
     if (error.kind === "protocol" && validated.sessionId && !session) {
       throw new BridgeError(`Could not continue session ${validated.sessionId}: ${error.message}`, {
@@ -336,6 +483,8 @@ export async function executeTask(request, { env = process.env, home, onEvent = 
   const outcome = classifyOutcome(turn);
   // `messages` feeds the transcript below and `modelRetries` the warnings; neither is in the document.
   const { messages, modelRetries, ...turnResult } = turn;
+  // What the run's credentials were and why they changed; says which quota was spent, never a credential.
+  const credentials = started.credentials?.report() ?? null;
   return {
     schema: RESULT_SCHEMA,
     runId: validated.runId ?? null,
@@ -358,9 +507,17 @@ export async function executeTask(request, { env = process.env, home, onEvent = 
     questions: started.record.questions,
     // Things that did not stop the task but explain it: servers the bridge could not pass,
     // workspace servers ZCode has not trusted, trust that could not be recorded, model requests
-    // ZCode had to retry. Then what was approved or refused on the user's behalf: a refusal
-    // leaves the turn a success.
-    warnings: [...warnings, ...permissionWarnings(started.record.permissions), ...retryWarnings(modelRetries)],
+    // ZCode had to retry, a credential that was out of quota or could not be used. Then what was
+    // approved or refused on the user's behalf: a refusal leaves the turn a success.
+    warnings: [
+      ...warnings,
+      ...permissionWarnings(started.record.permissions),
+      ...retryWarnings(modelRetries),
+      ...credentialWarnings({ ...credentials, failed: quotaFailure(turn) !== null }),
+    ],
+    // The credentials that answered this run's model requests, in order of their first use:
+    // "login" is the personal account, "api-key" the coding plan API key. Empty when none was asked for.
+    credentialSources: credentials?.sources ?? [],
     mcpServers: realServers(started.mcp.servers).map((server) => `${server.scope}:${server.name}`),
     // Workspace-declared servers ZCode refused to connect because nobody trusted them yet.
     mcpUntrusted: mcpReview.untrusted,

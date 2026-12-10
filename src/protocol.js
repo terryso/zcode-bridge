@@ -82,6 +82,8 @@ export class ZCodeClient extends EventEmitter {
   #exit = null;
   #stderrLines = [];
   #exitInfo = null;
+  /** close() was called: the agent may still be shutting down, but it is no longer listening. */
+  #closing = false;
   #stdoutEnded = false;
   #finalizeTimer = null;
   #drainDeadlinePassed = false;
@@ -286,16 +288,36 @@ export class ZCodeClient extends EventEmitter {
           });
         }
       } catch (error) {
-        this.respondError(
-          message.id,
-          error.code ?? -32603,
-          error.message,
-          error.data,
+        this.#answer(() =>
+          this.respondError(
+            message.id,
+            error.code ?? -32603,
+            error.message,
+            error.data,
+          ),
         );
         return;
       }
-      this.respond(message.id, result);
+      this.#answer(() => this.respond(message.id, result));
     })();
+  }
+
+  /**
+   * Writes the answer to a reverse request, unless there is nobody left to read it. A handler can
+   * wait as long as it likes — a hook that asks a person, or the Keychain question that a request
+   * for the personal account's credential waits up to two minutes for — and the agent may be gone
+   * or going by the time it returns: stopped, timed out, crashed, or simply finished with the run
+   * closing it. Writing to it throws then, and that throw used to escape as an unhandled
+   * rejection, which ends the process after the result was reported (verify-lifecycle, F3).
+   * An agent that is neither exited nor closing has to take the answer: a write that fails then
+   * is a fault, and is left to be heard of.
+   */
+  #answer(write) {
+    try {
+      write();
+    } catch (error) {
+      if (!this.#exit && !this.#closing) throw error;
+    }
   }
 
   // The 'exit' event can fire before the last stdout frames are read, so pending requests
@@ -344,6 +366,8 @@ export class ZCodeClient extends EventEmitter {
   async close({ timeoutMs = 10_000 } = {}) {
     const child = this.child;
     if (!child || this.#exit) return;
+    // From here on nothing is read from stdin any more, so an answer has nobody to go to (#answer).
+    this.#closing = true;
     if (!child.stdin.destroyed) child.stdin.end();
     if (await this.#waitForExit(timeoutMs)) return;
     child.kill("SIGTERM");

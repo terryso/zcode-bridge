@@ -5,6 +5,9 @@
 //
 // Every call runs with a clean environment (no desktop-injected ZCODE_* variables, no node on
 // PATH), which is how an external launcher such as another agent would invoke the bridge.
+//
+// The tasks here spend the coding plan key's quota when the machine has one (see
+// `withTestCredential`); one test spends what a task spends by default.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -36,9 +39,28 @@ const CLEAN_ENV = {
   ZCODE_BRIDGE_HOME: HOME,
 };
 
-function bridge(args, { cwd = WS, input, env = {}, timeoutMs = 400_000 } = {}) {
+/**
+ * The credential the tasks here are asked for: "api-key" once `doctor` has seen one on this
+ * machine, null before that and where there is none.
+ */
+let taskCredential = null;
+
+/**
+ * A task spends the personal account's quota by default and falls back to the coding plan key.
+ * These tests are about other behaviour, so on a machine that has the key they keep to it: the
+ * account's quota is the one the desktop app draws on (it can be used up while the tests run, and
+ * a switch sends the prompt again and adds a turn), and where nobody has answered the Keychain
+ * question every run would wait for a person. The default itself is the test "run with the
+ * default credential".
+ */
+const withTestCredential = (args) =>
+  taskCredential && ["run", "start"].includes(args[0]) && !args.includes("--credential")
+    ? [...args, "--credential", taskCredential]
+    : args;
+
+function bridge(args, { cwd = WS, input, env = {}, timeoutMs = 400_000, spendDefault = false } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(BIN, args, {
+    const child = spawn(BIN, spendDefault ? args : withTestCredential(args), {
       cwd,
       env: { ...CLEAN_ENV, ...env },
       stdio: ["pipe", "pipe", "pipe"],
@@ -72,6 +94,14 @@ const sleep = (ms) => new Promise((settle) => setTimeout(settle, ms));
 const warningsWithoutRetries = (result) =>
   result.warnings.filter((warning) => !/^ZCode retried \d+ model requests? that (was|were) rate-limited/.test(warning));
 
+/**
+ * The warnings that say which credential a run spent: the account was found out of quota by an
+ * earlier run, or could not be used, or was refused while the run was on. They depend on the
+ * machine and the day, like the one about retries.
+ */
+const CREDENTIAL_WARNING =
+  /^(This run did not start on |The personal account could not be used \(|ZCode refused a model request with error 1308: )/;
+
 const LONG_TASK =
   "在当前目录创建 slow.py：每 10 秒打印一行进度，共持续 150 秒。然后前台运行它，等它跑完后告诉我 done。不要用后台方式运行。";
 
@@ -87,9 +117,21 @@ test("doctor passes in a clean environment", opts, async () => {
   assert.equal(report.probe.ok, true);
   assert.equal(report.zcode.agent.source, "app-bundle");
   assert.ok(report.provider.builtinConfig.endsWith("zcode-builtin.json"));
-  // Whether a task can offer account-plan models, and where the key would come from — never the key.
-  assert.equal(typeof report.provider.accountModels.enabled, "boolean");
-  assert.equal(JSON.stringify(report).includes("apiKey"), false, "the report never carries a credential field");
+  // Whether a task can offer account-plan models, and where each credential would come from — never
+  // a credential. `keychainItem` is asked of the Keychain without reading the key, so no dialog.
+  const account = report.provider.accountModels;
+  assert.equal(typeof account.enabled, "boolean");
+  if (account.enabled) {
+    assert.ok(account.credentials.login || account.credentials["api-key"], JSON.stringify(account));
+    assert.deepEqual(Object.keys(account.credentials.login ?? { store: 0, keychainItem: 0 }).sort(), ["keychainItem", "store"]);
+    assert.ok([true, false, null].includes(account.credentials.login?.keychainItem));
+    assert.deepEqual(Object.keys(account.credentials["api-key"] ?? { from: 0 }), ["from"]);
+  }
+  for (const field of ["apiKey", "requestAuth"]) {
+    assert.equal(JSON.stringify(report).includes(`"${field}"`), false, `the report never carries a credential field (${field})`);
+  }
+  // What the tasks below are asked for (see withTestCredential).
+  taskCredential = account.credentials["api-key"] ? "api-key" : null;
 });
 
 test("run: a new session executes a task with tools and returns a structured result", opts, async () => {
@@ -141,6 +183,44 @@ test("run: a new session executes a task with tools and returns a structured res
   assert.match(log.stdout, /done in .*tool calls?/);
   const list = (await bridge(["list"])).json();
   assert.equal(list.runs[0].runId, result.runId);
+});
+
+test("run with the default credential: the result says which quota was spent, and a switch is reported", opts, async () => {
+  // The one task here that spends what a task spends by default: the personal account's quota,
+  // then the coding plan key's when the account cannot be used or is out of quota. It holds either
+  // way, so it needs neither quota on the account nor somebody at the Keychain dialog — where
+  // nobody has answered that dialog yet, the run waits for it (up to 2 minutes) and goes on.
+  const run = await bridge(["run", "只回复 OK。", "--cwd", WS], { spendDefault: true });
+  assert.equal(run.code, 0, run.stderr || run.stdout);
+  const result = run.json();
+  assert.equal(result.state, "completed");
+  assert.match(result.response, /OK/);
+  const sources = result.credentialSources;
+  assert.ok(Array.isArray(sources) && sources.length >= 1, JSON.stringify(sources));
+  assert.deepEqual([...sources].filter((name) => !["login", "api-key"].includes(name)), [], "only the two the bridge knows");
+  assert.equal(new Set(sources).size, sources.length, "each is named once, in the order it was used");
+  const warnings = warningsWithoutRetries(result);
+  const credentialWarnings = warnings.filter((warning) => CREDENTIAL_WARNING.test(warning));
+  assert.deepEqual(warnings.filter((warning) => !CREDENTIAL_WARNING.test(warning)), [], warnings.join("\n"));
+  if (sources.length === 2) {
+    // Seen on 2026-12-10: the account answered 1308, the run went on with the key.
+    assert.deepEqual(sources, ["login", "api-key"]);
+    assert.equal(credentialWarnings.length, 1, credentialWarnings.join("\n"));
+    assert.match(
+      credentialWarnings[0],
+      /^ZCode refused a model request with error 1308: the personal account's quota is exhausted until .+\. The run went on with the coding plan API key\.$/,
+    );
+    assert.equal(result.turnCount, 2, "the prompt was sent again in the same session");
+    assert.match(run.stderr, /— going on with the coding plan API key/);
+  } else if (sources[0] === "api-key") {
+    assert.equal(credentialWarnings.length, 1, credentialWarnings.join("\n"));
+    assert.match(
+      credentialWarnings[0],
+      /^(This run did not start on the personal account: an earlier run found its quota exhausted until .+, so it used the coding plan API key instead\.|The personal account could not be used \(.+\), so the run went on with the coding plan API key\.)$/,
+    );
+  } else {
+    assert.deepEqual([sources, credentialWarnings], [["login"], []], "the account served the run: nothing to warn about");
+  }
 });
 
 test("run --session: a later process continues the same session with its context", opts, async () => {

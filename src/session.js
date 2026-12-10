@@ -209,6 +209,11 @@ async function changeModel(client, method, params, describe) {
 
 /** The token fields of a turn's `usage`, and so of `subagentUsage`. */
 const USAGE_FIELDS = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "totalTokens"];
+/**
+ * The error codes with which ZCode says a plan's quota is used up. 1308 is the 5-hour limit of a
+ * coding plan, with the reset time in the message (measured on ZCode 0.18.4).
+ */
+const QUOTA_ERROR_CODES = new Set(["1308"]);
 
 /**
  * What ZCode's telemetry says about the model requests made while a run is on.
@@ -248,6 +253,18 @@ function createTelemetry({ sessionId, onEvent }) {
       };
       retries.push(retry);
       onEvent("model.retry", retry);
+      return;
+    }
+    // The plan's quota is used up. Every session reports it here, a subagent's included, and for
+    // them nothing else on the wire says so (measured on ZCode 0.18.4: the session's own turn
+    // also ends with `turn.failed`, carrying the same code and message).
+    if (params?.kind === "turn.terminal" && params.status === "failed" && QUOTA_ERROR_CODES.has(String(params.errorCode))) {
+      onEvent("quota.exhausted", {
+        code: String(params.errorCode),
+        message: typeof params.errorMessage === "string" ? params.errorMessage : null,
+        sessionId: typeof params.sessionId === "string" ? params.sessionId : null,
+        agentType: params.sessionId === sessionId ? null : (agents.get(params.sessionId) ?? "subagent"),
+      });
     }
   };
 

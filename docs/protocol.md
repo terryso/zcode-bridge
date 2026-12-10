@@ -80,12 +80,12 @@ stdio 上的 NDJSON，一行一个 JSON，只有 LF（`0x0a`）分帧。没有�
 ← {sessionId, eventSeq, events:[]}
 → session/send {sessionId, content, inputId}
 ← 反向请求 session/requestRuntimePreferences {scope:"user-execution"}
+← state.updated {scope:"session", reason:"prompt_started", patch:{status:"running"}}
+← {sessionId, accepted:true, stateRevision}                  （发后约 3 ms）
+← session/event turn.started
 ← 反向请求 session/readReplyLanguage {sessionId}
 ← 反向请求 interaction/requestProviderRuntimeHeaders      （当前模型是 account: 时，每次模型请求前）
 → {headersApplied:true, requestAuth:{apiKey}}
-← {sessionId, accepted:true, stateRevision}
-← state.updated {scope:"session", reason:"prompt_started", patch:{status:"running"}}
-← session/event turn.started
 ← session/event model.streaming × N（reasoning_delta / text_delta / tool_call …）
 ← session/event tool.updated {kind:"scheduled"} → {kind:"started"} → {kind:"result"}
 ← session/event turn.completed {response, resultType:"success", usage, duration, ...}
@@ -99,6 +99,8 @@ stdio 上的 NDJSON，一行一个 JSON，只有 LF（`0x0a`）分帧。没有�
 ← 子进程约 150 ms 后退出，exit 0
 ```
 
+**顺序更正（2026-12-10 实测）。** 上面这段原先把 `session/readReplyLanguage` 和凭据请求记在 `session/send` 的应答之前。按 2026-12-10 的 wire 记录（一次运行里两次 `session/send`）：`session/send` 的应答在 3 ms 后到；`turn.started` 在 2–320 ms 后到；`readReplyLanguage` 与凭据请求都在 `turn.started` **之后**。对 host 的含义：凭据请求到达时这一轮已经开始了，应答它不能依赖"还没开轮"（假 agent 也照这个次序）。
+
 ## 4. 反向请求一览
 
 | 方法 | 何时 | 应答 | 不答的后果 / 本桥接的默认处理 |
@@ -109,7 +111,7 @@ stdio 上的 NDJSON，一行一个 JSON，只有 LF（`0x0a`）分帧。没有�
 | `interaction/requestUserInput` | AskUserQuestion、ExitPlanMode 审批、MCP elicitation | `{action:"accept"\|"decline"\|"cancel", content?}` | AskUserQuestion 5 分钟后自动以空答案继续；计划审批永久阻塞 |
 | `interaction/requestOfficialMcpAuthHeaders` | 官方插件的 MCP server 连接时 | 需要桌面 host 的身份头 | 回 `-32601`：这些官方工具不可用，不影响模型调用 |
 | `interaction/requestCredentialCipher` | 解密 MCP OAuth 凭据 | 需要桌面 host 的凭据保险箱 | 回 `-32601`：走"安全存储不可用"分支 |
-| `interaction/requestProviderRuntimeHeaders` | 会话的当前模型是 `account:<套餐>/<模型>` 时，每次模型请求前（主 agent 和子代理都是） | `{headersApplied:true, requestAuth:{apiKey}}`，或 `{headersApplied:false, errorMessage}` | 桥接应答（`src/account.js`）：只对个人编程套餐，key 用 `bigmodel-api` 那条规则里的 coding plan API key。推送了账号状态却不应答这个请求的后果没有实测 |
+| `interaction/requestProviderRuntimeHeaders` | 会话的当前模型是 `account:<套餐>/<模型>` 时，每次模型请求前（主 agent 和子代理都是）；实测它到达时这一轮已经开始（见 §3） | `{headersApplied:true, requestAuth:{apiKey, apiKeyId}}`，或 `{headersApplied:false, errorMessage}` | 桥接应答（`src/account.js`）：只对个人编程套餐。默认先交个人账号的短效令牌（`src/plan-login.js`，见 §6"个人账号的凭据"），个人账号用不了或额度用完时交 `bigmodel-api` 那条规则里的 coding plan API key。推送了账号状态却不应答这个请求的后果没有实测 |
 | `subagents/readRuntimeConfig`、`bot/channel/reply`、`topic/resource/*`、`interaction/browser*`、`appControl/*` | 对应功能触发时 | 各有 schema | 本桥接未实现，回 `-32601` |
 
 **重发机制**：等待应答期间，agent 每 1 秒用新的协议 id 重发同一个交互请求（`INTERACTION_REQUEST_REANNOUNCE_INTERVAL_MS`，给断线重连的 host 重新登记用）。必须按业务 `requestId` 去重，否则策略会被重复执行。
@@ -255,7 +257,27 @@ plan 的限制来自权限服务里的一个"闸门"（`core/src/permission/serv
 
 **同一处还有第二个坑：stop 要送到"stop 之后才开跑"的那一轮。** stop 落在两轮之间时没有一轮可停，host 不发 `session/stop`；而汇报的那一轮可以在上面说的那次读返回之前就开跑。等待循环再运行时，看到的是"有一轮在跑、有 stop 在途"，却没有人去停它——桥接原先就这样跟着那一轮跑到自然结束，并按那一轮的结果报告（多半是 `completed`）。这是对照形式化模型读代码时发现、再用假 agent 复现的（让它压住 `session/read` 的应答，期间先落 stop、再开汇报轮）。现在桥接在听到这一轮开跑的那一步就把 stop 送给它（`stopRunningTurn`，每次运行最多送一次）。
 
-**额度用尽时的样子。** 套餐的 5 小时用量到上限后，agent 发 `turn.failed`：`error.code` 为 `"1308"`，`turnPhase` 为 `processing_input`，`error.message` 是 `[1308][已达到 5 小时的使用上限。您的限额将在 2026-12-09 20:38:14 重置。][<请求 id>]`，不带 `duration`。桥接把它作为任务失败报告（退出码 1）。
+**额度用尽时的样子。** 套餐的 5 小时用量到上限后，agent 发 `turn.failed`：`error.code` 为 `"1308"`，`turnPhase` 为 `processing_input`，`error.message` 是 `[1308][已达到 5 小时的使用上限。您的限额将在 2026-12-09 20:38:14 重置。][<请求 id>]`，不带 `duration`。原先桥接把它作为任务失败报告（退出码 1）；现在有另一份凭据可用时换过去重发（见本节末尾"个人账号的凭据"），都到了上限才这样报告。
+
+**1308 的完整帧序（2026-12-10 17:16 实测，个人账号的额度）。** 凭据请求在 1232 ms 到、桥接 1587 ms 后才应答（读钥匙串、解登录库、三次换令牌的请求），随后：
+
+```
+2822 ← v4/telemetry/event   kind: model.request.status, status: model_request_started, attempt 1 of 11
+7142 ← v4/telemetry/event   kind: model.request.status, status: model_request_failed,
+                                reason: "rate_limited", statusCode: 429, retryable: false, durationMs: 5909
+7147 ← v4/telemetry/turn-failure   errorReason: "rate_limited", errorStatusCode: 429, providerErrorCode: "1308"
+7147 ← v4/telemetry/event   kind: turn.terminal, status: "failed", errorCode: "1308", turnPhase: "processing_input",
+                                errorMessage: "[1308][已达到 5 小时的使用上限。您的限额将在 2026-12-10 18:00:31 重置。][<请求 id>]"
+7148 ← session/event turn.failed   error: {code: "1308", message: 同上, …}
+7153 → session/send          （桥接在同一会话里重发提示词，内容相同）
+```
+
+几点：
+
+- 被拒的那次请求花了 5.9 秒才被拒，不是立刻失败。
+- 遥测比 `turn.failed` 早到：桥接在遥测的 `model.request.status` 失败一帧上就换凭据（子代理的请求没有 `turn.failed` 可等），`turn.failed` 到了以后看凭据确实换过，才重发。同一个 1308 到达两次，只处理一次。
+- 它和并发限流的区别只在 `retryable`：限流是 `true`、`reason` 也是 `rate_limited`，agent 自己重试；1308 是 `false`，agent 不重试，这一轮直接失败。重置时间在消息里，精确到秒；按源码它是北京时间，与本机（东八区）的钟对得上，别的时区上没有试过。
+- 同一分钟里 API key 那一份额度是有的：重发后的请求立刻完成。两份凭据是两个互不相干的额度，这一点现在是实测。
 
 ### 遥测：`v4/telemetry/event`（2026-12-10 实测，ZCode 0.18.4）
 
@@ -290,11 +312,11 @@ ZCode 的源码公开在 GitHub 的 `zai-org/ZCode`（Apache-2.0，按版本整�
 
 **独立 CLI 是另一条路线。** `zcode --prompt` 和 TUI 带 `standalone` 启动（`apps/zcode-cli/packages/cli/src/prompt-command.ts`、`tui-prompt-handler-runtime.ts`），由 CLI 自己的凭据库（`zcode login` 写入）读账号状态并签发请求凭据，并且拒绝 host 覆盖（`…/app/standalone-account-provider-runtime.ts`）。`app-server` 入口没有这个选项。
 
-**对桥接的含义。** 经 app-server 用 `account:` 模型，host 必须做上面两件事。桥接两件都做（`src/account.js`，默认开启，`--no-account-models` 关闭）：桌面端做第二件事用的是从登录态签发的短期项目令牌，但 host 不一定要有登录态——个人 coding plan 的端点接受个人配置文件里那把 coding plan API key，见下一节。`bigmodel-api/` 不经过这套机制，它直接用个人配置文件里的 coding plan API key。
+**对桥接的含义。** 经 app-server 用 `account:` 模型，host 必须做上面两件事。桥接两件都做（`src/account.js`，默认开启，`--no-account-models` 关闭）。第二件事桥接有两种答法，默认照桌面端：从登录态签发短期项目令牌（`src/plan-login.js`，见下面"个人账号的凭据"）；个人账号用不了时，个人 coding plan 的端点也接受个人配置文件里那把 coding plan API key（下一节）。`bigmodel-api/` 不经过这套机制，它直接用个人配置文件里的 coding plan API key。
 
-### 让 `account:` 可用：不碰桌面端登录态的做法（2026-12-09 实测）
+### 让 `account:` 可用：用 coding plan API key 的做法（2026-12-09 实测）
 
-桥接做下面两步，`account:bigmodel-individual-coding-plan/*` 就能用，全程没有读桌面端的凭据库。下面的事实先是用一次性脚本在桥接的 `startAgent` 之上探测得到的，随后实现在桥接里，并经桥接本身复测（见本节末尾）。
+桥接做下面两步，`account:bigmodel-individual-coding-plan/*` 就能用，全程没有读桌面端的凭据库（2026-12-10 起这是个人账号用不了时的退路，默认走的是"个人账号的凭据"那一节）。下面的事实先是用一次性脚本在桥接的 `startAgent` 之上探测得到的，随后实现在桥接里，并经桥接本身复测（见本节末尾）。
 
 **第一步：推账号状态，不含密钥。** 发 `provider/updateAccountConfig`，只推一个套餐：
 
@@ -319,23 +341,76 @@ ZCode 的源码公开在 GitHub 的 `zai-org/ZCode`（Apache-2.0，按版本整�
 
 应答 `{headersApplied: true, requestAuth: {apiKey: <coding plan API key>}}`，key 取自 `~/.zcode/v2/provider_config.json` 里 `bigmodel-api` 那条规则的 `access.apiKey`，也就是桌面端自己写进去、`bigmodel-api/` 一直在用的那把。结果：主 agent 两轮都完成，定义里写 `account:bigmodel-individual-coding-plan/GLM-5.3-Flash` 的 `poteto-worker` 启动并跑完，读出了文件内容。这一轮里 agent 一共发了 9 次凭据请求（`GLM-5.4` 7 次、`GLM-5.3-Flash` 2 次）。
 
-**两条路线去的是同一个地方。** 内置配置里 `account:bigmodel-individual-coding-plan` 和 `bigmodel-api` 的模板都是 `anthropic-messages`、`https://open.bigmodel.cn/api/anthropic`、同样三个模型，区别只在凭据怎么给、id 的前缀是什么。两者是否记在同一份额度里没有单独核对；账号这条路线是否多带请求头也没有查（`apiKeyId`、`accountScope` 都是可选项，探测里没有给）。有一条相关的观察：2026-12-09 16:48 起桥接发起的任务（`account:` 和 `bigmodel-api` 两种 id 都有）报额度上限 `[1308]`，同一时刻桌面端的会话仍在正常出词。两者用的是不是同一份额度、桌面端是不是另一个账号，都没有查。
+**两条路线去的是同一个地方。** 内置配置里 `account:bigmodel-individual-coding-plan` 和 `bigmodel-api` 的模板都是 `anthropic-messages`、`https://open.bigmodel.cn/api/anthropic`、同样三个模型，区别只在凭据怎么给、id 的前缀是什么。两者是否记在同一份额度里没有单独核对；账号这条路线是否多带请求头也没有查（`apiKeyId`、`accountScope` 都是可选项，探测里没有给）。有一条相关的观察：2026-12-09 16:48 起桥接发起的任务（`account:` 和 `bigmodel-api` 两种 id 都有）报额度上限 `[1308]`，同一时刻桌面端的会话仍在正常出词。当时两者用的是不是同一份额度没有查；2026-12-10 查清了，是两个互不相干的额度：API key 那份在 14:44 到上限（15:45 重置），个人账号那份在 17:16 到上限（18:00:31 重置），17:16 个人账号被拒之后换 API key 的请求立刻完成。
 
 **副作用：新会话的默认模型换了。** 不调模型、只建会话对比：推送前 `settings.model.current` 是 `bigmodel-api/GLM-5.4`（`reasoningLevel: "max"`），推送后新建的会话是 `account:bigmodel-individual-coding-plan/GLM-5.4`（同为 `max`）。推送前建的会话不受影响，再读时 `available` 仍只有 `bigmodel-api/`。
 
 原因在源码里对得上。`session/create` 可以带 `model` 指定模型（`zcodeSessionCreateParamsSchema`），桥接目前不带，模型由 agent 定。这个用户的个人配置里没有 `defaultModelSelection`，于是走回退规则：按 Registry 顺序取第一个可选的模型，并补上最高档（`resolveInitialModelSelection`，`packages/provider/src/model-selection-config.ts`）。`bigmodel-family` 这一组的 provider 排在最前（`resolveProviderOrder`，`packages/provider/src/resolver.ts`），`account:bigmodel-*` 都属于这一组。账号状态推过去之前它们不可选，第一个可选的是 `bigmodel-api/GLM-5.4`；推过去之后就轮到账号套餐。所以一旦推了账号状态，主 agent 的每次请求也要走凭据应答。
 
-**没有测的。** 闲时套餐（`account:bigmodel-offpeak-idle-plan`，`https://zcode.z.ai/api/v1/off-peak/anthropic`）和高速卡（`account:bigmodel-highspeed-card`，`https://zcode.z.ai/api/v1/highspeed/anthropic`）在另一组地址上，没有试过这把 key 能不能用；z.ai 一侧的账号同理。个人配置文件里没有 coding plan API key 时（例如只用 OAuth 登录），这条路走不通，那时才需要从桌面端的登录态签发项目令牌（`packages/services/src/model-provider/accountProviderRequestAuthService.ts` 的 `loadIndividualPlanMaterial`），怎么读登录态、存在哪里都没有查。
+**没有测的。** 闲时套餐（`account:bigmodel-offpeak-idle-plan`，`https://zcode.z.ai/api/v1/off-peak/anthropic`）和高速卡（`account:bigmodel-highspeed-card`，`https://zcode.z.ai/api/v1/highspeed/anthropic`）在另一组地址上，没有试过这把 key 能不能用；z.ai 一侧的账号同理。个人配置文件里没有 coding plan API key 时（例如只用 OAuth 登录），这条路走不通，要从桌面端的登录态签发项目令牌（`packages/services/src/model-provider/accountProviderRequestAuthService.ts` 的 `loadIndividualPlanMaterial`）——桥接现在默认就走这条路，见下一节。
 
 **桥接的实现（`src/account.js`）。**
 
-- **取 key。** 个人配置里 `providerId` 为 `bigmodel-api` 的规则，`config.access.type` 必须是 `zhipu-coding-plan-api-key` 且 `config.access.apiKey` 非空；不满足就算没有，`doctor` 报 `provider.accountModels.enabled: false`。只任务（`run` / `start`）读它，只读命令不读。
+- **取 key。** 个人配置里 `providerId` 为 `bigmodel-api` 的规则，`config.access.type` 必须是 `zhipu-coding-plan-api-key` 且 `config.access.apiKey` 非空；不满足就算没有这一份，`doctor` 报 `provider.accountModels.credentials["api-key"]: null`（登录和密钥都没有时才是 `enabled: false`）。只任务（`run` / `start`）读它，只读命令不读。
 - **推送。** 每个 agent 进程推一次，在 `session/create` 之前。`revision` 是 `zcode-bridge/<时间戳>`；`basedOnZCodeBuiltinRevision` 现算：读内置配置文件的 `revision`，加上该文件绝对路径的 sha256。
 - **应答凭据请求。** 只应答 `providerId` 是 `account:bigmodel-individual-coding-plan`、且 `accountAccess.accountType` 是 `bigmodel`、`accountAccess.mode` 是 `individual-coding-plan` 的请求；其余回 `{headersApplied: false, errorMessage}`。
 - **核对。** `session/create` / `session/resume` 的应答里 `settings.model.available` 没有 `account:` 的 id 时，结果的 `warnings` 里写一条，并区分"agent 确认收到但没有采用"和"没有送达"。
 - **记录里没有 key。** key 只放在应答对象里。`--record-wire` 落盘前把应答里的 `requestAuth` 换成 `<redacted>`（`src/bridge.js` 的 `withoutCredentials`）。实测六份带 wire 记录的运行：凭据应答共 32 帧，全部是 `<redacted>`，没有一帧带 `apiKey`。单元测试守着结果、事件和 wire 三处。
 
 经桥接本身复测（ZCode 0.18.4）：主 agent 用 `account:bigmodel-individual-coding-plan/GLM-5.4`、角色定义写 `account:bigmodel-individual-coding-plan/GLM-5.3-Flash` 的 `poteto-worker` 启动并跑完；`--model 'account:bigmodel-individual-coding-plan/GLM-5.4'`、`--no-account-models`、续接会话都试过。一次主 agent 两轮加一个子代理的运行里，凭据请求是 5 次。
+
+### 个人账号的凭据：读登录库、换短效令牌（2026-12-10 实测 + 源码，ZCode 0.18.4）
+
+桌面端自己应答凭据请求时交的不是 coding plan API key，是从登录态签发的短期项目令牌（Project Access Token）。2026-12-10 起桥接默认照此做，个人账号用不了时退回上一节的做法。这一节按 ZCode 源码（`zai-org/ZCode@82a618d`）逐项移植，每小节注明出处；标"实测"的在这台机器的真实账号上看到过，其余按源码、未实测。
+
+**登录库长什么样。** `~/.zcode/v2/credentials.json` 是一个 JSON 对象，值是密封过的串：
+
+```
+enc:v2:<source>:<fingerprint>:<iv>.<tag>.<ciphertext>
+```
+
+- `source` 是 `os` 或 `env`：密封密钥来自系统凭据库，还是 `ZCODE_CREDENTIAL_SECRET`（无桌面环境的服务器）。同目录的 `credential-source` 文件（实测内容 `os\n`）把来源钉住：钉住之后别的来源一律报"不可用"。
+- `fingerprint` 是密封密钥的 SHA-256 的前 24 个十六进制字符（`keyFingerprint`），值自己说明是哪把密钥封的。
+- 其余是 AES-256-GCM 的三段 base64url：12 字节的 IV、16 字节的 tag、密文（实测长度 16、22、不定）。
+
+出处：`packages/shared/src/credential-security/systemCredentialCipher.ts` 的 `encrypt`、`open`、`decrypt`，前缀和来源标记在同目录的 `credentialFileState.ts`。实测：真实文件的 12 个字段全部是这个形状。
+
+**解密的次序**（同一文件的 `decrypt`）：不是 `enc:v2:` 开头的值，`enc:` 开头而又不是 `enc:v1:` 的是解密错误，其余走旧的加密器。`enc:v2:` 的值拆成 source、fingerprint、正文三段，三段之外、`source` 不在两个之内、`fingerprint` 不是 24 个十六进制字符——解密错误；`source` 与当前密钥的不同，或 `fingerprint` 与当前密钥的不同——"系统凭据存储不可用"；最后才 `open`，失败也是解密错误。ZCode 把这两类分开对待：读登录库时只对解密错误做清理（`clearCorruptOAuthSession`、`deleteUnreadable`），其他错误原样抛出（`isCredentialDecryptError`，`packages/services/src/oauth/repo/oauthCredentialRepo.ts`）。桥接不清理任何东西，只报三个固定的代码：`store-unreadable`、`store-key-source`、`store-key-mismatch`。
+
+> 第一版移植把格式读成 `enc:v2:os:<iv>.<tag>.<ciphertext>`，漏了 fingerprint。真实运行里钥匙串的密钥拿到了，登录库却报打不开；对照源码和真实文件的结构才改对。格式是从真实文件上核对过的，不是只看了源码。
+
+**密封密钥在钥匙串里。** 条目的 service 是 `ZCode Credential Encryption`，account 是凭据库绝对路径的 SHA-256（十六进制），密码是 32 字节密钥的 base64url（43 个字符）。读法：`security find-generic-password -s "ZCode Credential Encryption" -a <account> -w`（`SYSTEM_SERVICE`、`ENCODED_KEY_PATTERN`）。macOS 在别的程序第一次读它时弹窗等人。实测（2026-12-10）：不带 `-w` 的同一查询立刻返回、不弹窗——`doctor` 用它只问条目在不在；带 `-w` 的第一次运行从建会话到拿到答案 6 秒，之后的运行 2 秒以内。弹窗上点"始终允许"，macOS 记下的是 `/usr/bin/security` 这个程序（按钥匙串访问控制的机制，之后别的程序借它读不再被问；这一点未逐项实测）。
+
+**哪些字段算"登录了 BigModel"。**（`oauthCredentialRepo.ts` 的 `materialFromSnapshot`、`tokenSetFromSnapshot`、`parseStoredUserProfile`、`toOAuthUserProfileFromRawZaiUser`）
+
+1. `oauth:active_provider` 是当前登录的提供方，`oauth:<provider>:access_token` 非空。
+2. `oauth:<provider>:user_info` 解开之后是一份可用的资料：`id`、`username`、`displayName` 三个都是字符串；Z.ai 的提供方（`zai`、`zai_cn`）存的是后端 `data.user` 的原样（`user_id`、`name`、`email`），要映射回来，`user_id` 不是字符串且 `name`、`email` 都没有才算没有资料。
+3. `oauth:linked_bigmodel` 是 Z.ai 账号关联的 BigModel 账号，只在它的 `userId` 是字符串且等于当前资料的 `id`、`customerId` 和 `accessToken` 都是非空字符串时才算数。
+4. 提供方是 `bigmodel`（直接登录），或者第 3 条算数（Z.ai 登录后关联了 BigModel 账号）；都不满足就没有 BigModel 家族的材料。两条都在时关联的优先：`accountIdentity` 是它的 `customerId`，登录令牌是它的 `accessToken`。
+
+实测的这台机器：`oauth:active_provider` 解开是 `bigmodel`，另有 `oauth:linked_bigmodel`，所以走的是关联账号那一路。库里还有 `project-key-location:v1:<accountId>`（ZCode 自己记的密钥位置）、`zcodejwttoken`、`oauth:session_revision`、一个团队套餐的 api-key、bot 和 mcp 的字段——桥接只读上面三条列出的那几个。
+
+**换令牌的三次请求。**（`packages/shared/src/project-access-token-client.ts`、`project-access-token.ts`；origin `https://bigmodel.cn`。桥接的 `fetchJson`：15 秒超时，最多读 64 KB）
+
+| 次序 | 请求 | 头 | 取什么 |
+|---|---|---|---|
+| 1 | `GET /api/biz/customer/getCustomerInfo` | `Authorization: <登录令牌>`（原样，不加 `Bearer`） | 机构列表。优先名字含"默认机构"的；项目里排除 `projectType` 为 `2`（团队）的，优先名字含"默认项目"的 |
+| 2 | `GET /api/biz/v1/organization/{org}/projects/{project}/api_keys` | 同上 | `name` 为 `zcode-api-key` 的那一条的 `apiKey`（它是密钥记录的 id）。找不到就报 `plan_key_missing`，桥接不创建 |
+| 3 | `POST …/api_keys/{id}/access_tokens` | `Authorization: Bearer <登录令牌>`；体 `{clientType: "zcode", clientVersion}` | `data` 里的 `accessToken`、`tokenType`（必须是 `Bearer`）、`expiresIn`、`expiresAt`；`enable: false` 表示套餐不允许 |
+
+头怎么加是照 ZCode 的客户端写的，服务器对另一种写法是否接受没有测。成功后桥接回答凭据请求 `{headersApplied: true, requestAuth: {apiKey: <短效令牌>, apiKeyId}}`。实测（2026-12-10 17:16，额度已用完）：从凭据请求到应答 1587 ms；agent 带它发出的模型请求 5.9 秒后被 1308 拒绝——令牌是被接受的，额度是另一回事。实测（同日 18:20，额度未满）：凭据请求 1364 ms 后应答，模型请求 5.8 秒完成，整次运行 7.5 秒，`credentialSources: ["login"]`、`turnCount: 1`、`warnings: []`；这一轮结束后 agent 又要了两次凭据（不在任何一轮里的请求，例如生成标题），都在 1 ms 内用同一枚令牌应答。
+
+换令牌时桥接拿主意的几种情形，按 ZCode 的做法、用假的 BigModel 测的，没有在真实账号上发生过：到期前两分钟（最多再减一分钟的抖动）换新的；只有网络错误、超时、429、5xx 算"一时的错"（`ProjectAccessTokenTransientError`），才重试一次并保留还没过期的那枚，401 / 403 直接算失败；HTTP 404 只当"密钥记录明确不存在"，丢掉记住的位置重查一次（ZCode 留到下一次请求再查，桥接没有下一次，就在这里做完）。
+
+**密钥位置记在桥接这边。** 机构、项目、密钥记录的 id 记在 `plan-key-location.json`，下次运行省掉前两次请求。都是 id，不是凭据；记录过期只多付两次查询。实测（2026-12-10）：文件是 17:16 那次运行写下的，18:20 的运行没有重写它，所以按代码省掉了前两次请求。
+
+**桥接的实现（`src/plan-login.js`、`src/account.js`、`src/quota.js`）。**
+
+- 顺序 `login` → `api-key`（`--credential auto`）；`login`、`api-key` 各只用一份；机器上只有一份时默认就是它。
+- 一次运行读一次钥匙串、换一次令牌，之后的请求直接用。agent 退出时钥匙串还没答的话，这次等待作废（`keychain-cancelled`，不算运行失败），`security` 进程被结束。钥匙串最多等 120 秒；agent 等凭据的时限是 180 秒（`PROVIDER_RUNTIME_HEADERS_TIMEOUT_MS`，`apps/zcode-cli/packages/bootstrap/src/zcode-protocol/provider-runtime-headers.ts`），这个时限没有在真实弹窗上等到过。
+- 1308 到达后：遥测的 `model.request.status` 失败一帧就换凭据，主会话的 `turn.failed` 到了以后重发提示词（上一轮没做事就原样重发，做了事就让 agent 从中断处继续）。重置时间记进 `quota.json`，到点前的运行直接从另一份起步。实测的三种起步（2026-12-10）：`quota.json` 记着个人账号到 18:00:31 才恢复时，17:38 的运行直接从 API 密钥起步，一轮，`warnings` 里一条 `This run did not start on the personal account: an earlier run found its quota exhausted until 2026-12-10 18:00, so it used the coding plan API key instead.`；18:19（过了重置时间）的运行回到个人账号，那条记录不再起作用（它留在文件里，到下次记下新的超限时才清掉）；18:20 带 `--credential api-key` 而 API 密钥的额度当时已用完的一次运行以退出码 1 结束，进度里是 `⚠ the API key's quota is exhausted until 2026-12-10 20:45 (ZCode error 1308) — no other credential is left`。子代理的切换只用假 agent 测过。
+- 错误只带固定的代码（`credentialReason`），上游的应答体不进任何记录。
+- 密钥、登录令牌、短效令牌、API key 只在应答对象里。实测：一次真实运行留下的 10 个文件与真实的密钥逐个比对，没有出现；wire 记录里的凭据应答是 `"requestAuth":"<redacted>"`。
 
 ### 模型与思考档位（2026-12-09 实测，ZCode 0.18.4）
 
@@ -447,5 +522,10 @@ server 在会话启动后才开始连接，模型的初始工具列表里没有�
 | 默认模型与默认档位 | `packages/provider/src/model-selection-config.ts`（`resolveInitialModelSelection`）、`packages/provider/src/resolver.ts`（`resolveProviderOrder`） |
 | 内置配置版本号的写法 | `packages/provider-node/src/zcode-builtin-provider-config-source.ts`（`snapshotFromRelease`） |
 | 账号推送的接收与应用 | `apps/zcode-cli/packages/bootstrap/src/zcode-protocol/account-provider-config.ts`、`packages/provider/src/registry-service.ts` |
+| 桌面 host 应答凭据请求 | `packages/services/src/zcode-agent/zcodeAgentService.ts`（`respondAccountRequestAuthWithoutInteraction`）、`packages/services/src/model-provider/accountProviderRequestAuthService.ts` |
+| agent 等凭据的时限 | `apps/zcode-cli/packages/bootstrap/src/zcode-protocol/provider-runtime-headers.ts`（`PROVIDER_RUNTIME_HEADERS_TIMEOUT_MS`） |
+| 登录库的密封与解密 | `packages/shared/src/credential-security/systemCredentialCipher.ts`、同目录 `credentialFileState.ts` |
+| 哪些字段算登录了 BigModel | `packages/services/src/oauth/repo/oauthCredentialRepo.ts`（`materialFromSnapshot`、`tokenSetFromSnapshot`、`parseStoredUserProfile`） |
+| 换项目令牌的三次请求 | `packages/shared/src/project-access-token-client.ts`、`project-access-token.ts` |
 | 后台任务完成即排队通知 | `apps/zcode-cli/packages/core/src/subagent/runner.ts`（`enqueueBackgroundNotification`） |
 | 官方文档 | `docs/zcode-protocol.md`、`docs/i18n/agent-reply-language.md`、`docs/ask-user-question-auto-resolution.md` |

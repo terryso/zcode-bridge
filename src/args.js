@@ -56,6 +56,7 @@ const VALUE_OPTIONS = {
   "--file": "file",
   "--mcp-config": "mcpConfig",
   "--reply-language": "replyLanguage",
+  "--credential": "credential",
 };
 
 const FLAG_OPTIONS = {
@@ -98,6 +99,7 @@ export function parseTaskArgs(argv, command) {
     includeUserMcp: options.noUserMcp ? false : undefined,
     includeWorkspaceMcp: options.noWorkspaceMcp ? false : undefined,
     accountModels: options.noAccountModels ? false : undefined,
+    credential: options.credential,
     trustWorkspaceMcp: options.trustWorkspaceMcp ?? false,
     replyLanguage: options.replyLanguage,
     recordWire: options.recordWire,

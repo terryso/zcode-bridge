@@ -2,6 +2,8 @@
 // Raw protocol traffic is never mixed in: reverse requests can carry encrypted credential
 // blobs and telemetry notifications outnumber useful events 50 to 1.
 
+import { CREDENTIAL_SOURCES, credentialClock, credentialLabel, credentialReason } from "./account.js";
+
 const TEXT_FLUSH_CHARS = 2_000;
 const TEXT_FLUSH_MS = 500;
 
@@ -34,6 +36,7 @@ const PERSISTED_TYPES = new Set([
   "background",
   "background.failed",
   "model.retry",
+  "quota",
   "timeout",
   "stop.failed",
   "messages.failed",
@@ -112,11 +115,31 @@ export function describeEvent(type, data = {}) {
       return `⚠ model request ${describeRetryCause(data)}${who}${attempt}${delay}`;
     }
     case "account":
-      // Delivered and answered are in events.ndjson; only a request the bridge cannot answer is news.
+      // Delivered and answered are in events.ndjson; only a request the bridge cannot answer as
+      // it wanted is news.
+      if (data.failed) {
+        const next = data.next ? ` — going on with ${credentialLabel(data.next)}` : " — no other credential is left";
+        return `account models: ${credentialLabel(data.source)} could not be used (${credentialReason(data.reason)})${next}`;
+      }
       if (data.answered === false) {
-        return `account models: no credential for ${data.providerId ?? "this provider"}${data.mode ? ` (${data.mode})` : ""}`;
+        const why = data.reason ? `: ${credentialReason(data.reason)}` : "";
+        return `account models: no credential for ${data.providerId ?? "this provider"}${data.mode ? ` (${data.mode})` : ""}${why}`;
       }
       return null;
+    case "quota": {
+      // A plan's quota is used up: now (ZCode error 1308), or by an earlier run, which is why this
+      // one starts elsewhere. With another credential the run goes on; a turn that failed is sent
+      // again (executeTask).
+      const quota = CREDENTIAL_SOURCES[data.source]?.quota ?? data.source;
+      const who = data.agentType ? `${data.agentType}: ` : "";
+      const until = credentialClock(data.until);
+      if (data.phase === "skipped") {
+        return `⚠ ${who}${quota} was found exhausted until ${until} (by an earlier run) — going on with ${credentialLabel(data.to)}`;
+      }
+      return data.to
+        ? `⚠ ${who}${quota} is exhausted until ${until} (ZCode error ${data.code}) — going on with ${credentialLabel(data.to)}`
+        : `⚠ ${who}${quota} is exhausted until ${until} (ZCode error ${data.code}) — no other credential is left`;
+    }
     case "timeout":
       return `timeout after ${Math.round((data.timeoutMs ?? 0) / 1000)} s — stopping the task`;
     case "stop.failed":

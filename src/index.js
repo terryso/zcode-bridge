@@ -54,8 +54,10 @@ export { RunStore, bridgeHome } from "./runs.js";
  * @param object.trustWorkspaceMcp  true to trust the MCP servers the workspace declares (default: never).
  * @param object.accountModels      false to keep `account:<plan>/<model>` ids unavailable. By
  *                            default the bridge delivers the account state to the agent and
- *                            answers its credential requests with the coding plan key ZCode has
- *                            stored (src/account.js).
+ *                            answers its credential requests (src/account.js).
+ * @param object.credential  "auto" (default) | "login" | "api-key" — which quota the requests of
+ *                            account-plan models spend: the personal account's, then the coding
+ *                            plan API key's when the first is out of quota or cannot be used.
  * @param object.timeoutMs    Stop the task after this many milliseconds (0 = no limit).
  * @param object.signal       AbortSignal; aborting stops the task gracefully. An abort that lands
  *                            after the turn has ended changes nothing: the result is the turn's own.

@@ -18,7 +18,9 @@ Run real ZCode tasks from the shell and get a structured result back — the sam
 B=<path to the zcode-bridge repository>/bin/zcode-bridge
 ```
 
-Full reference: `<path to the zcode-bridge repository>/README.md`. Protocol notes: `<path to the zcode-bridge repository>/docs/protocol.md`.
+Full reference: `<repository>/README.en.md` (English) or `<repository>/README.md` (Chinese). Protocol notes: `<repository>/docs/protocol.md` (Chinese).
+
+`$B` exists only in the shell where it was set, so set it in the same shell line that uses it. An agent that runs the next command in a new shell otherwise ends up with the bare command name. When `bin/zcode-bridge` is on the `PATH` (a symlink in `/usr/local/bin`, for example), write `zcode-bridge <command> …` as it is. An agent's shell may not have that directory on its `PATH`, so check with `command -v zcode-bridge` before you count on it.
 
 ## Decide how to run
 
@@ -30,6 +32,7 @@ Full reference: `<path to the zcode-bridge repository>/README.md`. Protocol note
 | Only a plan, no changes | add `--mode plan` |
 | Long prompt | `$B run - --cwd <repo> <<'EOF' … EOF` |
 | Another model or reasoning level | `--model '<providerId>/<modelId>$<level>'`, e.g. `bigmodel-api/GLM-5.4$max`; without `$<level>` GLM-5.4 runs at `high` |
+| Spend only one of the two quotas | add `--credential login` (the account signed in to the desktop app) or `--credential api-key`; by default the run starts on the personal account and falls back to the API key |
 | The task delegates to subagents, or runs a playbook that fans out | `$B start "<task>" --cwd <repo>` → `{"runId" …}`, then `$B wait <runId> --timeout 14400` (4 h). The run lasts until they report back; one arena run took 2 h 14 min |
 
 Write the task the way you would for a capable engineer who cannot ask questions: goal, relevant paths, constraints, how to verify. Nobody will answer prompts while it runs — permission prompts are answered by `--permission-policy` (default `allow`), questions are auto-continued.
@@ -37,7 +40,7 @@ Write the task the way you would for a capable engineer who cannot ask questions
 ## Read the result
 
 - **Exit code first.** `0` is the only success. `1` task failed · `2` usage · `3` environment (run `$B doctor`) · `4` timeout · `5` stopped · `6` unknown run. On `4`, read `response` before anything else: the main agent may already be done, with only a background job still holding the run open (that case is read from the code, not yet seen in a real run).
-- Then the JSON: `ok`, `state`, `response` (the agent's final reply), `toolCalls`, `fileChanges`, `sessionId`, `effectiveMode`, `turnCount`, `usage`, `subagentUsage`.
+- Then the JSON: `ok`, `state`, `response` (the agent's final reply), `toolCalls`, `fileChanges`, `sessionId`, `effectiveMode`, `turnCount`, `usage`, `subagentUsage`, `credentialSources`.
 - **Exit code 0 does not mean the job got done.** The turn can succeed while the agent reports it could not do something. Check `warnings`, and check `toolCalls` / `fileChanges` against what the task asked for instead of trusting the wording of `response`. A `warnings` entry that says a tool call was **refused** names a step that did not run.
 - `show <runId>` prints the full transcript with every tool input and output.
 
@@ -51,14 +54,15 @@ Write the task the way you would for a capable engineer who cannot ask questions
 - **Several sessions at once hit the plan's rate limit.** Model requests fail with HTTP 429 and ZCode retries them itself (1–60 s apart, up to 11 attempts). The bridge prints `⚠ model request rate-limited (HTTP 429) · <agent> · attempt N of 11` for each and counts them in `warnings`. Nothing to fix; the run is only slower. Fan out to fewer subagents at once to avoid it.
 - **Time and tokens are not quality.** In one arena run through this bridge, GLM-5.3 candidates delivered in 12–36 minutes on 0.7–1.6M tokens, while two GLM-5.4 (`high`) candidates took 84–88 minutes on 7.5–9.5M tokens — and the main agent and the cross-judge both ranked the GLM-5.4 candidates first and second. Judge a seat by what it delivers before changing `.zcode/pstack-models.md`.
 - **GLM-5.4 runs at `high` by default.** That is the bridge's choice; ZCode's own default is `max`. Pass `--thought-level max` (or `--model '…/GLM-5.4$max'`) to change it. Quote any model id that contains `$`.
-- **Role agents written with `account:<plan>/<model>` work.** The bridge makes those ids available from the coding-plan key ZCode has stored (`--no-account-models` turns that off). If one fails to start with `Account connection unavailable`, `warnings` says why unless the opt-out was passed; `bigmodel-api/<model>` works either way.
+- **Role agents written with `account:<plan>/<model>` work.** The bridge makes those ids available with the account signed in to the ZCode desktop app, and falls back to the coding-plan key stored in ZCode's config (`--no-account-models` turns the ids off). If one fails to start with `Account connection unavailable`, `warnings` says why unless the opt-out was passed; `bigmodel-api/<model>` works on a machine that has the key stored.
 - **MCP tools connect lazily.** If the task needs an MCP tool, say in the prompt: "if the tool is not in your list yet, wait for the server with WaitForMcpServers". Otherwise the agent may answer "tool does not exist" — with exit code 0.
 - **Workspace MCP servers need trust.** A server declared in `<repo>/.zcode/config.json` can run any command, so ZCode connects it only after the user has trusted that declaration. By default it is skipped and named in `warnings` / `mcpUntrusted`. `$B mcp status --cwd <repo>` shows the state. Trust it only for a repository the user vouches for: `$B run … --trust-workspace-mcp` (all of them) or `$B mcp trust <name> --cwd <repo>` (one). The trust is stored by ZCode and sticks, for the desktop app too; `$B mcp untrust <name> --cwd <repo>` withdraws it.
 - **One session, one thread of work.** For a new topic start a new session. Never continue a session that is running in the ZCode desktop app.
 - **Sessions started here do not show in the desktop app's sidebar**, but they are real: `$B sessions --cwd <repo>` lists them and `--session` continues them.
 - A simple turn costs tens of thousands of tokens (mostly cached system prompt), a run that delegates far more: one arena run (five candidates and a judge) took 2 h 14 min and about 40M tokens. Do not poll with extra runs; use `status` / `log --follow`.
 - **The agent's shell inherits the bridge's `PATH`.** With a minimal environment (`PATH=/usr/bin:/bin`) there is no `node` or `git` in it. In one run the agents found `/opt/homebrew/bin/node` themselves, but that is up to the model: when the caller's environment is minimal, say in the prompt where the tools are.
-- **When the plan's usage cap is reached, the run fails at once** — exit code 1, and ZCode's message with the reset time in `error.message`. Do not retry before that time.
+- **A run spends the personal account's quota first, and switches by itself when it is used up.** The two quotas are `login` (the account signed in to the desktop app) and `api-key` (the coding-plan key in ZCode's config). When one answers error 1308, the bridge moves to the other and sends the prompt again in the same session: the run still completes, `credentialSources` lists both, and `warnings` says which ran out and until when. Runs started before that time begin on the other quota. Only when every credential available to the run is out does it fail: exit code 1, ZCode's message with the reset time in `error.message`. Do not retry before that time. `--credential login` / `api-key` restricts a run to one of them.
+- **The first run on a new machine may wait for a macOS Keychain dialog.** Reading the personal account's login needs the key that seals ZCode's credential store, and macOS asks before it hands that key to a program that is not ZCode. With nobody there to click, the bridge waits up to 120 s (from the code; never timed on a real dialog), then goes on with the API key and says so in `warnings`. On a machine that runs unattended, click "Always Allow" once — and know that macOS then trusts `/usr/bin/security` for that item, not this bridge alone (by how Keychain access control works; not tested with a second program).
 
 ## When something fails
 

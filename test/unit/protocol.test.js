@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { BridgeError, HOST_REQUEST, LineSplitter, ZCodeClient } from "../../src/protocol.js";
 import { createHostHandlers } from "../../src/host.js";
 
@@ -65,6 +67,61 @@ test("a reverse request the host does not implement is answered with -32601", as
   const result = await client.request("session/unhandled", {});
   assert.equal(result.error.code, -32601);
   assert.match(result.error.message, /interaction\/requestSomethingElse/);
+});
+
+test("an answer that arrives after the agent is gone is dropped: nothing is written to it, and nothing is left unhandled", { timeout: 10_000 }, async (t) => {
+  // A handler can wait for a person, or for the Keychain's question: the agent may be gone by the
+  // time it returns (verify-lifecycle, F3). The test runner takes an unhandled rejection for a
+  // failure of the test that is running, so that is what this test would fail with.
+  for (const ending of ["exits", "is closed"]) {
+    const client = startFakeClient({
+      handlers: {
+        "interaction/requestPermission": async () => {
+          await new Promise((settle) => setTimeout(settle, 150));
+          return { decision: "allow" };
+        },
+      },
+    });
+    t.after(() => client.close());
+    client.request("session/permission", {}).catch(() => {}); // the agent asks the host for a permission
+    await new Promise((settle) => setTimeout(settle, 30)); // …and the answer is in the making
+    if (ending === "exits") client.child.kill("SIGKILL");
+    else await client.close();
+    await new Promise((settle) => setTimeout(settle, 300)); // the handler returns, and its answer has nowhere to go
+    assert.ok(client.closed, `the agent ${ending} before the handler returned`);
+  }
+});
+
+test("while the agent is there an answer reaches it; a write that fails on a live agent is a fault the process does not hide", { timeout: 15_000 }, async (t) => {
+  const client = startFakeClient();
+  t.after(() => client.close());
+  assert.equal((await client.request("session/permission", {})).answer.decision, "allow");
+
+  // The agent is alive and writing the answer fails in the wire tap: a fault of the bridge's own,
+  // which is not dropped the way "nobody to answer" is. It ends the process, as before. (The
+  // agent's own requests carry string ids.) A process of its own: the test runner would take
+  // the rejection for a failure of the test.
+  const protocol = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), "..", "..", "src", "protocol.js")).href;
+  const fault = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      [
+        `import { ZCodeClient } from ${JSON.stringify(protocol)};`,
+        "const client = new ZCodeClient({",
+        `  command: process.execPath, args: [${JSON.stringify(FAKE_AGENT)}], env: process.env,`,
+        '  handlers: { "interaction/requestPermission": () => ({ decision: "allow" }) },',
+        '  onMessage: (direction, message) => { if (direction === "out" && typeof message.id === "string") throw new Error("wire tap broke"); },',
+        "});",
+        "client.start();",
+        'client.request("session/permission", {}).catch(() => {});',
+      ].join("\n"),
+    ],
+    { encoding: "utf8", timeout: 10_000 },
+  );
+  assert.notEqual(fault.status, 0, `the fault is not hidden: exit ${fault.status}`);
+  assert.match(fault.stderr, /wire tap broke/);
 });
 
 test("protocol errors reject with the agent's code and data", async (t) => {

@@ -21,9 +21,21 @@
 //                                         first, like guarded mode does for `rm -rf`.
 //                                         "use an account model" asks the host for the
 //                                         credential of one account-plan model request, like an
-//                                         agent that runs on `account:bigmodel-…` does.
+//                                         agent that runs on `account:bigmodel-…` does, after
+//                                         the prompt is accepted and its turn announced (the
+//                                         order the real agent keeps).
 //                                         "a rate-limited turn" has its model request refused
 //                                         once (HTTP 429) and reports the retry in telemetry.
+//                                         A prompt that begins "[zcode-bridge] The previous
+//                                         turn stopped" — what the bridge sends again after a
+//                                         quota failure — asks for the credential the same way,
+//                                         and is answered like any other turn.
+//                                         With FAKE_AGENT_QUOTA_ON=<prefixes> a request made
+//                                         with a credential that starts with one of them is
+//                                         refused like a used-up plan quota (ZCode error 1308,
+//                                         turn.failed); FAKE_AGENT_QUOTA_RESET is the reset time
+//                                         in that message, and FAKE_AGENT_TOOL_BEFORE=1 has the
+//                                         turn make a tool call before its request is refused.
 //                                         "fail a tool call" makes one call that ends with
 //                                         tool.updated kind "error", like an Agent call whose
 //                                         subagent cannot start; session/messages then holds
@@ -53,11 +65,18 @@
 //   session/messages, session/last      → what the fake agent remembers (answers, trust calls)
 //   mcp/list, workspace/mcp/trust       → workspace trust reviews, like the real agent's
 //   notify/...                          → notifications are echoed back as a "echo" notification
+//   --version                           → 0.0.0-fake, like the real CLI's answer to `zcode --version`
 
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { resolve } from "node:path";
+
+// What the real CLI answers to `zcode --version`, which `doctor` asks for.
+if (process.argv.includes("--version")) {
+  process.stdout.write("0.0.0-fake\n");
+  process.exit(0);
+}
 
 let nextReverseId = 1;
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
@@ -74,7 +93,7 @@ const reverse = (method, params) =>
 const pendingReverse = new Map();
 
 // What the fake agent remembers between requests; tests read it back through `session/last`.
-const memory = { modes: new Map(), trusted: new Set(), trustCalls: [], mcpLists: [], creates: [], permissionAnswers: [], order: [], accountConfigs: [], headerAnswers: [], modelCalls: [] };
+const memory = { modes: new Map(), trusted: new Set(), trustCalls: [], mcpLists: [], creates: [], permissionAnswers: [], order: [], accountConfigs: [], headerAnswers: [], modelCalls: [], prompts: [] };
 /** Tests live in another process: mirror what the agent remembers into FAKE_AGENT_STATE. */
 // Every bridge call starts a fresh agent process; real trust outlives a process, so the fake
 // agent reloads what the previous one remembered.
@@ -82,7 +101,7 @@ if (process.env.FAKE_AGENT_STATE) {
   try {
     const saved = JSON.parse(readFileSync(process.env.FAKE_AGENT_STATE, "utf8"));
     for (const name of saved.trusted ?? []) memory.trusted.add(name);
-    for (const key of ["trustCalls", "mcpLists", "creates", "permissionAnswers", "order", "accountConfigs", "headerAnswers", "modelCalls"]) memory[key].push(...(saved[key] ?? []));
+    for (const key of ["trustCalls", "mcpLists", "creates", "permissionAnswers", "order", "accountConfigs", "headerAnswers", "modelCalls", "prompts"]) memory[key].push(...(saved[key] ?? []));
     for (const [sessionId, mode] of Object.entries(saved.modes ?? {})) memory.modes.set(sessionId, mode);
   } catch {
     // first process: nothing to remember yet
@@ -106,6 +125,16 @@ const isPlan = (sessionId) => memory.modes.get(sessionId) === "plan";
 let openTurn = null;
 /** The turn is over; hold the session/messages answer so a test can act meanwhile. */
 let slowMessages = false;
+/**
+ * FAKE_AGENT_QUOTA_ON is a comma-separated list of credential prefixes. When the host hands over
+ * a credential that starts with one of them, the model request is refused the way the real agent
+ * reports a used-up plan quota; FAKE_AGENT_QUOTA_RESET is the reset time in that message.
+ */
+const quotaPrefixes = (process.env.FAKE_AGENT_QUOTA_ON ?? "").split(",").filter(Boolean);
+const QUOTA_RESET = process.env.FAKE_AGENT_QUOTA_RESET ?? "2099-01-01 15:45:00";
+const QUOTA_MESSAGE = `[1308][已达到 5 小时的使用上限。您的限额将在 ${QUOTA_RESET} 重置。][202612101520375fdacd98d72945ec]`;
+/** The prompts that run on an account-plan model: the test's own, and the bridge's "continue" after a quota failure. */
+const asksForCredential = (content) => content === "use an account model" || content.startsWith("[zcode-bridge] The previous turn stopped");
 const digestOf = (name) => createHash("sha256").update(name).digest("hex");
 // Sends the event and returns nothing: wrapping it in another send() wrote a bare `true` frame.
 const event = (sessionId, turnId, type, payload) => {
@@ -119,6 +148,47 @@ let nextTelemetrySeq = 1;
  */
 const telemetry = (sessionId, kind, fields) =>
   send({ method: "v4/telemetry/event", params: { version: 1, eventId: `tel_${nextTelemetrySeq}`, eventSeq: nextTelemetrySeq++, occurredAt: Date.now(), sessionId, kind, ...fields } });
+
+// ---- credentials of account-plan model requests --------------------------------------------------
+/**
+ * Asks the host for the credential of one model request, as an agent does before every request
+ * it makes on an account-plan model. What the credential was is not remembered, only whether one
+ * came. `refused` says it is one FAKE_AGENT_QUOTA_ON names.
+ */
+async function askCredential(sessionId, requestId) {
+  try {
+    const answer = await reverse("interaction/requestProviderRuntimeHeaders", {
+      requestId,
+      sessionId,
+      workspace: { workspacePath: process.cwd(), workspaceKey: process.cwd() },
+      modelSelection: { providerId: ACCOUNT_PROVIDER, modelId: "GLM-5.3-Flash" },
+      providerId: ACCOUNT_PROVIDER,
+      accountAccess: { type: "zhipu-account", accountType: "bigmodel", mode: "individual-coding-plan", entitled: true },
+      reason: "model-request",
+    });
+    const key = typeof answer.requestAuth?.apiKey === "string" ? answer.requestAuth.apiKey : "";
+    memory.headerAnswers.push({ headersApplied: answer.headersApplied === true, hasKey: key.length > 0 });
+    return { refused: quotaPrefixes.some((prefix) => key.startsWith(prefix)) };
+  } catch (error) {
+    // A host that does not answer at all (-32601): the request fails, as it would in the real agent.
+    const notImplemented = /does not implement/.test(error.message);
+    memory.headerAnswers.push({ headersApplied: false, hasKey: false, ...(notImplemented ? { notImplemented: true } : {}) });
+    return { refused: false };
+  }
+}
+
+/**
+ * A model request the plan refused because its quota is used up, as the real agent reports it
+ * (measured on ZCode 0.18.4, 2026-12-10): the request fails with HTTP 429 and is not retried,
+ * and the turn ends failed with the provider's code 1308 and the time the quota comes back.
+ */
+function quotaRefusalInTelemetry(sessionId, requestId) {
+  const request = { requestId, providerId: ACCOUNT_PROVIDER, modelId: "GLM-5.4", querySource: sessionId === CHILD_SESSION ? "subagent" : "main_turn" };
+  telemetry(sessionId, "model.request.status", { ...request, status: "model_request_started", attempt: 1, maxAttempts: 11 });
+  telemetry(sessionId, "model.request.status", { ...request, status: "model_request_failed", attempt: 1, maxAttempts: 11, durationMs: 590, reason: "rate_limited", statusCode: 429, retryable: false });
+  telemetry(sessionId, "turn.terminal", { status: "failed", errorCode: "1308", errorMessage: QUOTA_MESSAGE, turnPhase: "processing_input" });
+}
+const QUOTA_FAILURE = { code: "1308", message: QUOTA_MESSAGE, attribution: { source: "provider", providerErrorCode: "1308", retryable: false } };
 
 // ---- models -------------------------------------------------------------------------------------
 // Like the real agent's list (measured on ZCode 0.18.4): three API-key models, each with the
@@ -209,8 +279,13 @@ function scheduleBackground(kind, sessionId) {
   if (kind.includes("that stays running")) return;
   if (kind.includes("hold the follow-up") && kind.includes("exit on stop")) onStop = "exit";
   readDelayMs = kind.includes("with a slow read") ? (kind.includes("a late report") ? 300 : 60) : 0;
-  setTimeout(() => {
-    subagentTelemetry(kind);
+  setTimeout(async () => {
+    // "…that is out of quota": the subagent's own request is refused (FAKE_AGENT_QUOTA_ON) and
+    // only its telemetry says so — it is not this session's turn. It was answered, so there is no
+    // use to report.
+    const refused = kind.includes("out of quota") && (await askCredential(CHILD_SESSION, "hdr_sub")).refused;
+    if (refused) quotaRefusalInTelemetry(CHILD_SESSION, "req_sub_0");
+    else subagentTelemetry(kind);
     subagentToolCall(sessionId);
     const finished = new Date().toISOString();
     job = { ...job, status: "completed", ...(kind.includes("without a timestamp") ? {} : { completedAt: finished }) };
@@ -228,7 +303,8 @@ const CHILD_SESSION = "sess_child";
  * with its use and the chunks it streamed, and — when the prompt says "that is rate-limited" —
  * one attempt before them that the plan refused (HTTP 429) and ZCode retried, like real
  * candidates that started at once (measured on ZCode 0.18.4: twelve such retries among three of
- * them, delays of 1.3–30.3 s).
+ * them, delays of 1.3–30.3 s). For "…that is out of quota" this is not called at all: the
+ * subagent's request is refused and only its telemetry says so (see scheduleBackground).
  */
 function subagentTelemetry(kind) {
   const request = { providerId: ACCOUNT_PROVIDER, modelId: "GLM-5.3-Flash", querySource: "subagent" };
@@ -297,7 +373,7 @@ function failingToolCall({ sessionId, envelope, userMessageId }) {
 }
 
 /** The agent starts a turn of its own to report the job, and ends it unless held. */
-function startFollowUp(kind, sessionId) {
+async function startFollowUp(kind, sessionId) {
   activeTurnId = FOLLOW_UP.turnId;
   event(sessionId, FOLLOW_UP.turnId, "turn.started", { turnNumber: 1, input: "<task-notification>…", messageId: FOLLOW_UP.messageId, inputId: FOLLOW_UP.inputId });
   if (kind.includes("hold the follow-up")) {
@@ -309,6 +385,12 @@ function startFollowUp(kind, sessionId) {
     process.exit(3);
   }
   activeTurnId = null;
+  // "…that is out of quota": the reporting turn makes a request of its own, on whatever the host
+  // hands over by then.
+  if (kind.includes("out of quota") && (await askCredential(sessionId, "hdr_follow_up")).refused) {
+    event(sessionId, FOLLOW_UP.turnId, "turn.failed", { inputId: FOLLOW_UP.inputId, error: QUOTA_FAILURE });
+    return;
+  }
   if (kind.includes("that fails")) {
     event(sessionId, FOLLOW_UP.turnId, "turn.failed", { inputId: FOLLOW_UP.inputId, response: "", error: { message: "background failure" } });
     return;
@@ -403,6 +485,7 @@ const methods = {
   "session/subscribe": async (params) => ({ sessionId: params.sessionId, eventSeq: 0, events: [] }),
   "session/send": async (params, id) => {
     const { sessionId, inputId, content } = params;
+    memory.prompts.push(content);
     if (content === "run a dangerous command") {
       // Like the real agent in guarded mode for `rm -rf`: it asks before the call runs, and the
       // turn still ends as success when the answer is no (measured on ZCode 0.18.4).
@@ -433,33 +516,34 @@ const methods = {
         }),
       );
     }
-    if (content === "use an account model") {
-      // Like an agent that runs a request on an account-plan model: it asks its host for the
-      // credential first. What the key was is not remembered, only whether one came.
-      let answer = {};
-      let notImplemented = false;
-      try {
-        answer = await reverse("interaction/requestProviderRuntimeHeaders", {
-          requestId: `hdr_${inputId}`,
-          sessionId,
-          workspace: { workspacePath: process.cwd(), workspaceKey: process.cwd() },
-          modelSelection: { providerId: ACCOUNT_PROVIDER, modelId: "GLM-5.3-Flash" },
-          providerId: ACCOUNT_PROVIDER,
-          accountAccess: { type: "zhipu-account", accountType: "bigmodel", mode: "individual-coding-plan", entitled: true },
-          reason: "model-request",
-        });
-      } catch (error) {
-        // A host that does not answer at all (-32601): the request fails, as it would in the real agent.
-        notImplemented = /does not implement/.test(error.message);
-      }
-      memory.headerAnswers.push({
-        headersApplied: answer.headersApplied === true,
-        hasKey: typeof answer.requestAuth?.apiKey === "string" && answer.requestAuth.apiKey.length > 0,
-        ...(notImplemented ? { notImplemented: true } : {}),
-      });
-    }
     const envelope = (type, payload) => event(sessionId, "turn_1", type, payload);
     activeTurnId = "turn_1";
+    if (asksForCredential(content)) {
+      // Like the real agent (measured on ZCode 0.18.4): the prompt is accepted and its turn
+      // announced before the agent asks its host for the credential of its first model request.
+      reply(id, { sessionId, accepted: true });
+      envelope("turn.started", { inputId, messageId: `user_${inputId}` });
+      if (content === "use an account model" && process.env.FAKE_AGENT_TOOL_BEFORE === "1") {
+        // Like a turn that had already done some work when its model request was refused. The turn
+        // that is sent again to continue the work does not do it a second time.
+        for (const [kind, extra] of [
+          ["scheduled", { input: { file_path: "/tmp/notes.txt" } }],
+          ["started", {}],
+          ["result", { result: { content: "notes", success: true, perf: { totalMs: 1 } } }],
+        ]) {
+          event(sessionId, "turn_1", "tool.updated", { kind, toolCallId: "call_before", toolName: "Read", ...extra });
+        }
+      }
+      // One process can serve several turns of a run (the bridge sends the prompt again after a
+      // quota failure): whether this one is refused is decided per turn.
+      if ((await askCredential(sessionId, `hdr_${inputId}`)).refused) {
+        quotaRefusalInTelemetry(sessionId, `req_${inputId}`);
+        envelope("turn.failed", { inputId, error: QUOTA_FAILURE });
+      } else {
+        envelope("turn.completed", { inputId, response: "fake answer", resultType: "success", durationMs: 7, usage: { totalTokens: 5 } });
+      }
+      return undefined; // the prompt was answered at once, as the real agent answers it
+    }
     envelope("turn.started", { inputId, messageId: `user_${inputId}` });
     if (content === "a rate-limited turn") {
       // The session's own request, refused once and retried: reported like a subagent's, under
@@ -579,6 +663,7 @@ const methods = {
     accountConfigs: memory.accountConfigs,
     headerAnswers: memory.headerAnswers,
     modelCalls: memory.modelCalls,
+    prompts: memory.prompts,
   }),
   "mcp/list": async (params) => {
     memory.mcpLists.push(params);

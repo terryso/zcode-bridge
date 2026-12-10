@@ -26,7 +26,8 @@ import { inspectEnvironment, isDirectory } from "./env.js";
 import { readDesktopSettings } from "./settings.js";
 import { createReporter, describeEvent } from "./reporter.js";
 import { BridgeError } from "./protocol.js";
-import { CODING_PLAN_PAIRS, loadAccountModels } from "./account.js";
+import { CREDENTIAL_CHOICES, CODING_PLAN_PAIRS, loadAccountModels } from "./account.js";
+import { credentialsFile, keychainItemExists } from "./plan-login.js";
 import { RunStore, bridgeHome, isProcessAlive, preview } from "./runs.js";
 import { EXIT, errorDocument, exitCodeForState } from "./result.js";
 
@@ -79,6 +80,9 @@ Options for run / start:
   --no-user-mcp            Do not pass your user-level ZCode MCP servers
   --no-workspace-mcp       Do not pass MCP servers from <cwd>/.zcode/config.json
   --no-account-models      Do not make account:<plan>/<model> ids available (default: on)
+  --credential <which>     auto | login | api-key — which quota account-plan requests spend
+                           (default: auto — the personal account, then the API key when the first
+                           is out of quota or cannot be used)
   --trust-workspace-mcp    Trust the MCP servers the workspace declares  (default: never)
   --reply-language <text>  Desktop "reply language" setting for this run (default: desktop setting)
   --record-wire            Also dump protocol frames to wire.ndjson (debug; stream.chunk telemetry left out)
@@ -181,6 +185,7 @@ function buildRequest(parsed, text) {
     includeUserMcp: parsed.includeUserMcp,
     includeWorkspaceMcp: parsed.includeWorkspaceMcp,
     accountModels: parsed.accountModels,
+    credential: parsed.credential,
     trustWorkspaceMcp: parsed.trustWorkspaceMcp,
     replyLanguage: parsed.replyLanguage,
     recordWire: Boolean(parsed.recordWire),
@@ -510,8 +515,9 @@ async function commandDoctor(argv, ctx) {
   const environment = inspectEnvironment({ env: ctx.env, home: homedir() });
   const problems = environmentProblems(environment);
   const settings = readDesktopSettings(environment.settingsFile);
+  // With the environment doctor was given, as everywhere else here: a task looks for the store there too.
   const account = problems.length === 0
-    ? loadAccountModels({ personal: environment.provider.personal, builtin: environment.provider.builtin })
+    ? loadAccountModels({ personal: environment.provider.personal, builtin: environment.provider.builtin, env: ctx.env, home: homedir() })
     : null;
   const report = {
     ok: problems.length === 0,
@@ -537,11 +543,28 @@ async function commandDoctor(argv, ctx) {
       builtinConfig: environment.provider.builtin,
       personalConfig: environment.provider.personal,
       personalConfigExists: environment.provider.personalExists,
-      // Whether a task can offer `account:<plan>/<model>` ids (src/account.js). Says where the key
-      // comes from, never what it is.
+      // Whether a task can offer `account:<plan>/<model>` ids, and which credentials it can then
+      // spend (src/account.js). Says where each comes from, never what it is. The Keychain is
+      // asked whether it holds the entry for ZCode's store, not for the key: `keychainItem` is
+      // true when a run will find one (and macOS asks the first time), false when there is none,
+      // null when it could not be told.
       accountModels: account
-        ? { enabled: true, provider: account.accountProvider, keyFrom: `${account.keyProvider} in the personal provider config` }
-        : { enabled: false, reason: `no ${CODING_PLAN_PAIRS[0].keyProvider} key in the personal provider config` },
+        ? {
+            enabled: true,
+            provider: account.accountProvider,
+            credentials: {
+              login: account.credentialsFile
+                ? { store: account.credentialsFile, keychainItem: await keychainItemExists(account.credentialsFile) }
+                : null,
+              "api-key": account.apiKey ? { from: `${account.keyProvider} in the personal provider config` } : null,
+            },
+          }
+        : {
+            enabled: false,
+            reason:
+              `neither a ${CODING_PLAN_PAIRS[0].keyProvider} key in the personal provider config, ` +
+              `nor a ZCode login in ${credentialsFile({ env: ctx.env, home: homedir() })}`,
+          },
     },
     // Desktop settings mirrored into bridge-launched sessions (see src/settings.js).
     desktopSettings: settings

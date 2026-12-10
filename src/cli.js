@@ -46,6 +46,8 @@ const RUN_TITLE = "zcode-bridge run";
 const DEFAULT_MODE = "guarded";
 const POLL_MS = 500;
 const STOP_GRACE_MS = 30_000;
+/** How long `stop` gives a killed process to be gone before it reads the result once more. */
+const KILL_WAIT_MS = 2000;
 const NO_TASK = "No task text. Pass it as arguments, with --file <path>, or with - to read stdin.";
 
 const execFileAsync = promisify(execFile);
@@ -187,6 +189,12 @@ function ownerGone(status) {
   return isProcessAlive(status.pid)
     ? `the process that ran it is gone and pid ${status.pid} now belongs to another process`
     : "the process that ran it exited without writing a result";
+}
+
+/** Prints a result the way `run` and `wait` print it, with the exit code that goes with it. */
+function deliver(ctx, result) {
+  ctx.emit(publicResult(result));
+  return result.exitCode ?? exitCodeForState(result.state);
 }
 
 /** The status of a run that exists. A damaged status file is named, not read as "no pid". */
@@ -346,32 +354,32 @@ async function commandWait(argv, ctx) {
   const store = storeFor(ctx.env);
   const runId = resolveRun(store, positionals[0]);
   if (!runId) return notFound(ctx, positionals[0]);
-  const deliver = (result) => {
-    ctx.emit(publicResult(result));
-    return result.exitCode ?? exitCodeForState(result.state);
-  };
   const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : 0;
   for (;;) {
     const result = store.readResult(runId);
-    if (result) return deliver(result);
+    if (result) return deliver(ctx, result);
     const status = statusOf(store, runId);
-    // The worker writes result.json before it marks the run finished, so a finished status
-    // without a result takes a deleted or damaged file; until 2026-12-11 `wait` had no end
-    // there. The status is read after the result, and the worker may finish between the two
-    // (two processes), so result.json is read once more before the run is called resultless.
-    if (FINAL_STATES.includes(status.state)) {
+    // Both facts were read after the result at the head of the loop, and the worker may have
+    // finished in between: it writes result.json, marks the run finished and exits. So before
+    // either is acted on, the result is read once more.
+    //   - A finished status without a result takes a deleted or damaged file; until 2026-12-11
+    //     `wait` had no end there.
+    //   - A process that is gone writes nothing more. Concluding from the earlier read answered
+    //     worker-lost over a result that was on disk (measured 2026-12-11: 4 of 80 runs).
+    if (FINAL_STATES.includes(status.state) || (status.pid && !ownerAlive(status))) {
       const written = store.readResult(runId);
-      if (written) return deliver(written);
-      const message = `Run ${runId} is marked ${status.state} but has no result: ${store.path(runId, "result.json")} is missing or not readable.`;
-      const document = errorDocument(new Error(message), { kind: "bridge", runId });
-      ctx.emit(document);
-      return document.exitCode;
-    }
-    if (status.pid && !ownerAlive(status)) {
-      const message = `Run ${runId} has no process running it: ${ownerGone(status)}. See ${store.path(runId, "worker.log")}`;
-      const document = errorDocument(new Error(message), { kind: "worker-lost", runId });
-      finalizeRun(store, runId, document);
-      ctx.emit(document);
+      if (written) return deliver(ctx, written);
+      let document;
+      if (FINAL_STATES.includes(status.state)) {
+        const message = `Run ${runId} is marked ${status.state} but has no result: ${store.path(runId, "result.json")} is missing or not readable.`;
+        document = errorDocument(new Error(message), { kind: "bridge", runId });
+        ctx.emit(document);
+      } else {
+        const message = `Run ${runId} has no process running it: ${ownerGone(status)}. See ${store.path(runId, "worker.log")}`;
+        document = errorDocument(new Error(message), { kind: "worker-lost", runId });
+        finalizeRun(store, runId, document);
+        ctx.emit(document);
+      }
       return document.exitCode;
     }
     if (deadline && Date.now() > deadline) {
@@ -432,6 +440,8 @@ async function commandLog(argv, ctx) {
     if (store.readResult(runId)) return 0;
     const status = statusOf(store, runId);
     if (status.pid && !ownerAlive(status)) {
+      // Read once more: the worker may have written its result after the read above (see commandWait).
+      if (store.readResult(runId)) return 0;
       out(`zcode-bridge: ${ownerGone(status)}`);
       return 1;
     }
@@ -449,10 +459,7 @@ async function commandStop(argv, ctx) {
   if (FINAL_STATES.includes(status.state) || !ownerAlive(status)) {
     // Also false for a pid another process has by now: that one is never signalled.
     const result = store.readResult(runId);
-    if (result) {
-      ctx.emit(publicResult(result));
-      return result.exitCode ?? exitCodeForState(result.state);
-    }
+    if (result) return deliver(ctx, result);
     const document = errorDocument(
       new Error(`Run ${runId} is not running (state: ${status.state}) and has no result.`),
       { runId },
@@ -468,10 +475,7 @@ async function commandStop(argv, ctx) {
   const deadline = Date.now() + STOP_GRACE_MS;
   while (Date.now() < deadline) {
     const result = store.readResult(runId);
-    if (result) {
-      ctx.emit(publicResult(result));
-      return result.exitCode ?? EXIT.stopped;
-    }
+    if (result) return deliver(ctx, result);
     if (!ownerAlive(status)) break;
     await sleep(POLL_MS);
   }
@@ -479,7 +483,17 @@ async function commandStop(argv, ctx) {
   if (ownerAlive(status)) {
     process.kill(status.pid, "SIGKILL");
     killed = true;
+    // The worker writes nothing once the kill has landed, and only then is the reading below final.
+    for (let waited = 0; waited < KILL_WAIT_MS && isProcessAlive(status.pid); waited += POLL_MS) {
+      await sleep(POLL_MS);
+    }
   }
+  // The worker may have written its result between the last read of the loop and the reading that
+  // found it gone: that reading takes a `ps` call, and a worker that stops fast has exited by then
+  // (measured 2026-12-11: 12 of 12 stops of a task started with `run` replaced the "cancelled"
+  // result with the error document below).
+  const written = store.readResult(runId);
+  if (written) return deliver(ctx, written);
   // A worker that is still starting has no handler for the signal yet and dies on the spot
   // (measured 2026-12-11: `stop` right after `start`).
   const message = killed

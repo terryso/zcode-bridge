@@ -15,12 +15,15 @@ keywords:
 Run real ZCode tasks from the shell and get a structured result back — the same role `claude -p` plays for Claude Code. ZCode keeps its own model, tools, plugins and skills; this only launches it and reports what happened.
 
 ```bash
-B=<path to the zcode-bridge repository>/bin/zcode-bridge
+command -v zcode-bridge            # prints its path when the short name works
+B=<repository>/bin/zcode-bridge    # otherwise
 ```
+
+The bridge is `bin/zcode-bridge` in the repository that holds this skill, which lives at `<repository>/skills/zcode-bridge/SKILL.md`. When `bin/zcode-bridge` was symlinked into a directory on the `PATH`, `command -v zcode-bridge` finds it, and the examples below work with `zcode-bridge` in place of `$B`. Otherwise the skill is usually a symlink: `ls -l` on the directory of this skill shows where it points, and the repository is the directory above its `skills/` folder. An agent's shell may not have that directory on its `PATH`, so check before you count on the short name.
 
 Full reference: `<repository>/README.en.md` (English) or `<repository>/README.md` (Chinese). Protocol notes: `<repository>/docs/protocol.md` (Chinese).
 
-`$B` exists only in the shell where it was set, so set it in the same shell line that uses it. An agent that runs the next command in a new shell otherwise ends up with the bare command name. When `bin/zcode-bridge` is on the `PATH` (a symlink in `/usr/local/bin`, for example), write `zcode-bridge <command> …` as it is. An agent's shell may not have that directory on its `PATH`, so check with `command -v zcode-bridge` before you count on it.
+`$B` exists only in the shell where it was set, so set it in the same shell line that uses it. An agent that runs the next command in a new shell otherwise ends up with the bare command name.
 
 ## Decide how to run
 

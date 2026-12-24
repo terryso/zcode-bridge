@@ -83,7 +83,9 @@ test("--help and --version", async (t) => {
   assert.match(io.output.stdout, /zcode-bridge run \[text\]/);
   io.output.stdout = "";
   assert.equal(await main(["--version"], io), 0);
-  assert.equal(io.output.stdout, "0.1.0\n");
+  const { version } = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
+  assert.equal(io.output.stdout, `${version}\n`);
+  assert.ok(HELP.startsWith(`zcode-bridge ${version} `));
 });
 
 test("unknown commands and bad options are usage errors with a JSON document on stdout", async (t) => {

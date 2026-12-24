@@ -1,6 +1,6 @@
 {
   "name": "zcode-bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Let external agents and scripts launch tasks in ZCode (Z.ai coding agent) over the app-server protocol.",
   "private": true,
   "type": "module",

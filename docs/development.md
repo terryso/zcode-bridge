@@ -5,12 +5,15 @@
 ```bash
 npm test                              # 单元测试：不启动 ZCode、不调模型，约 15 秒
 ZCODE_BRIDGE_E2E=1 npm run test:e2e   # 端到端：真实启动 ZCode 任务，消耗模型额度和套餐用量，约 8 分钟
+ZCODE_BRIDGE_PERMISSION_E2E=1 node --test test/e2e/permission-config.e2e.test.js  # 独立权限回归，仅个人登录套餐，不回退 API Key
 npm run verify:lifecycle              # 形式化检验：TLC 穷举 turn 与后台任务的生命周期模型，不启动 ZCode，约 2.5 秒
 ```
 
 单元测试不启动 ZCode、不调模型。`bridge.test.js` 用一个讲同一套协议的假 agent（`test/fixtures/fake-agent.mjs`）跑一遍从启动到结果的整个过程。ZCode 的登录库和 BigModel 的应答来自 `test/fixtures/login-store.mjs`，里面没有一样是真的凭据。给夹具加方法，不要另写一个夹具。
 
 端到端测试在干净环境里调用真实的 `bin/zcode-bridge`（`PATH=/usr/bin:/bin`，没有桌面端注入的变量），这是外部调用方的真实条件。它会走一遍真实的授信流程：在一个临时目录上授信再撤销，不留下授信记录。它会派一个真实的子代理，角色定义写在临时目录的 `.zcode/agents/` 里，模型是 `account:` id。任务默认用个人账号的额度，但端到端里的任务在机器上存了套餐密钥时都带 `--credential api-key`，不占桌面端在用的那份额度。只有一个用例按默认方式跑，个人账号有没有额度它都成立。在没人点过钥匙串弹窗的机器上，它先等最多 2 分钟。所以整套测试需要套餐密钥那份额度。2026-12-10 带着新用例跑过其中三项（`doctor`、默认凭据、建文件的一次任务），三项都通过。第三项是在 API 密钥的额度恢复之后补跑的。2026-12-10 晚上带着新用例把整套从头到尾跑过一遍，20 个全过，7 分 53 秒。
+
+独立权限回归使用另一个显式开关 `ZCODE_BRIDGE_PERMISSION_E2E=1`，所有任务固定 `--credential login`，不回退 API Key，不加载用户/工作区 MCP；只在测试创建的隔离目录执行无害命令。覆盖后台启动时的配置快照、精确 Bash 允许与未列出请求的拒绝、旧策略显式拒绝与默认允许，以及带配置的 Plan 只读执行。2026-12-24 在 ZCode 桌面版 4.2.1（内置 CLI 0.18.4）上三项通过，约 81 秒；没有重跑上述完整端到端套件。
 
 ## 一次任务的流程
 

@@ -381,6 +381,7 @@ agent 的 shell 继承桥接进程的 `PATH`。调用方的环境很干净时（
 ```bash
 npm test                              # 单元测试：不启动 ZCode、不调模型，约 15 秒
 ZCODE_BRIDGE_E2E=1 npm run test:e2e   # 端到端：真实启动 ZCode 任务，消耗模型额度和套餐用量，约 8 分钟
+ZCODE_BRIDGE_PERMISSION_E2E=1 node --test test/e2e/permission-config.e2e.test.js  # 权限回归：仅个人登录套餐，消耗额度
 npm run verify:lifecycle              # 形式化检验，不启动 ZCode，约 2.5 秒
 ```
 

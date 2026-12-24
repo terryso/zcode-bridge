@@ -381,6 +381,7 @@ The complete table and how to read the run records are in [docs/troubleshooting.
 ```bash
 npm test                              # unit tests: no ZCode start, no model call, about 15 s
 ZCODE_BRIDGE_E2E=1 npm run test:e2e   # end to end: starts real ZCode tasks, spends model quota, about 8 min
+ZCODE_BRIDGE_PERMISSION_E2E=1 node --test test/e2e/permission-config.e2e.test.js  # permission regression: personal login quota only
 npm run verify:lifecycle              # formal check of the lifecycle models, no ZCode start, about 2.5 s
 ```
 

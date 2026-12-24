@@ -20,6 +20,7 @@
 // for the result's `warnings` (permissionWarnings).
 
 import { HOST_REQUEST } from "./protocol.js";
+import { matchingRule, validatePermissionConfig } from "./permission-config.js";
 
 export const PERMISSION_POLICIES = ["allow", "deny"];
 
@@ -111,7 +112,7 @@ function listCalls(entries) {
  */
 export function permissionWarnings(permissions) {
   const warnings = [];
-  const refusedHere = permissions.filter((entry) => entry.decision === "deny" && entry.decidedBy !== "hook");
+  const refusedHere = permissions.filter((entry) => entry.decision === "deny" && !["hook", "config"].includes(entry.decidedBy));
   const refusedByHook = permissions.filter((entry) => entry.decision === "deny" && entry.decidedBy === "hook");
   const approvedHere = permissions.filter((entry) => entry.decision === "allow" && entry.decidedBy === "policy:allow");
 
@@ -143,6 +144,10 @@ export function permissionWarnings(permissions) {
         `Approved: ${listCalls(approvedHere)}.`,
     );
   }
+  const configApprovals = permissions.filter((entry) => entry.decidedBy === "config" && entry.decision === "allow");
+  const configRefusals = permissions.filter((entry) => entry.decidedBy === "config" && entry.decision === "deny");
+  if (configApprovals.length) warnings.push(`Unattended --permission-config approved ${calls(configApprovals.length)} by exact match; see permissions[].`);
+  if (configRefusals.length) warnings.push(`Unattended --permission-config refused ${calls(configRefusals.length)} with no matching rule. The task may be incomplete; see permissions[].`);
   return warnings;
 }
 
@@ -151,6 +156,7 @@ export function permissionWarnings(permissions) {
  * Hooks are optional; without them the policy applies.
  */
 export function createHostHandlers(options = {}) {
+  const config = options.permissionConfig === undefined ? undefined : validatePermissionConfig(options.permissionConfig);
   const cache = new InteractionCache();
   const record = { permissions: [], questions: [] };
 
@@ -169,6 +175,13 @@ export function createHostHandlers(options = {}) {
       answer = "deny";
       decidedBy = "plan";
       forcedReason = PLAN_MCP_DENY_REASON;
+    } else if (config) {
+      const index = matchingRule(config, request);
+      decidedBy = "config";
+      answer = index >= 0 ? "allow" : "deny";
+      forcedReason = index >= 0
+        ? `Approved once by --permission-config allow[${index}] (exact match).`
+        : "No exact --permission-config rule matches this request. Report what could not be done.";
     } else if (options.onPermission) {
       answer = await options.onPermission({
         sessionId: request.sessionId,

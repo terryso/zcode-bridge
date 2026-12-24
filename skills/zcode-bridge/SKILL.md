@@ -38,7 +38,7 @@ Full reference: `<repository>/README.en.md` (English) or `<repository>/README.md
 | Spend only one of the two quotas | add `--credential login` (the account signed in to the desktop app) or `--credential api-key`; by default the run starts on the personal account and falls back to the API key |
 | The task delegates to subagents, or runs a playbook that fans out | `$B start "<task>" --cwd <repo>` → `{"runId" …}`, then `$B wait <runId> --timeout 14400` (4 h). The run lasts until they report back; one arena run took 2 h 14 min |
 
-Write the task the way you would for a capable engineer who cannot ask questions: goal, relevant paths, constraints, how to verify. Nobody will answer prompts while it runs — permission prompts are answered by `--permission-policy` (default `allow`), questions are auto-continued.
+Write the task the way you would for a capable engineer who cannot ask questions: goal, relevant paths, constraints, how to verify. Nobody will answer prompts while it runs — permission prompts are answered by `--permission-policy` (default `allow`) or by `--permission-config <file>` (an exact JSON Bash-input allowlist; unmatched requests denied; see README). The options are mutually exclusive, and the config is not an OS sandbox. Questions are auto-continued.
 
 ## Read the result
 

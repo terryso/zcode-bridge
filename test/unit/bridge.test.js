@@ -1447,3 +1447,24 @@ test("a run that sent its prompt again is reported as one: the last attempt's re
   assert.equal(mergeAttempts([]), undefined);
   assert.equal(mergeAttempts([first, undefined]).inputId, "the caller's own", "a turn that never came back is left out");
 });
+
+test("runTask accepts a policy snapshot without inheriting the default allow policy", async (t) => {
+  const { runTask } = await import("../../src/index.js");
+  const box = sandbox(t, null);
+  const permissionConfig = { version: 1, allow: [{ toolName: "Bash", input: { command: "/usr/bin/true" } }] };
+  const result = await runTask({ text: "permission-config probe", cwd: box.repo, permissionConfig }, { env: box.env });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.permissions.map(({ decision, decidedBy }) => [decision, decidedBy]), [
+    ["allow", "config"], ["deny", "config"], ["deny", "config"], ["deny", "config"], ["deny", "config"],
+  ]);
+  const denied = await runTask({ text: "permission-config probe", cwd: box.repo, mode: "plan", permissionConfig: { version: 1, allow: [] } }, { env: box.env });
+  assert.equal(denied.permissions.at(-1).decidedBy, "plan");
+  assert.equal(denied.permissions.at(-1).decision, "deny");
+  await assert.rejects(runTask({ text: "x", cwd: box.repo, permissionConfig, onPermission: () => "allow" }, { env: box.env }), /cannot be combined/);
+  // If the agent reports yolo despite the requested Plan mode, abort before sending the task.
+  const wrong = sandbox(t, null);
+  await assert.rejects(runTask({ text: "permission-config probe", cwd: wrong.repo, mode: "plan", permissionConfig }, {
+    env: { ...wrong.env, FAKE_AGENT_PERMISSION_MODE: "yolo" },
+  }), /cannot run in yolo/);
+  assert.equal(agentMemory(wrong.state).prompts.length, 0);
+});

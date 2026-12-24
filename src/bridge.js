@@ -25,6 +25,7 @@ import {
   setWorkspaceMcpTrust,
 } from "./mcp.js";
 import { createHostHandlers, PERMISSION_POLICIES, permissionWarnings } from "./host.js";
+import { validatePermissionConfig } from "./permission-config.js";
 import { BridgeError, ZCodeClient } from "./protocol.js";
 import { describeRetryCause } from "./reporter.js";
 import { quotaResetTime } from "./quota.js";
@@ -127,6 +128,7 @@ export function startAgent(
     : null;
   const { handlers, record } = createHostHandlers({
     permissionPolicy: request.permissionPolicy,
+    permissionConfig: request.permissionConfig,
     onPermission: request.onPermission,
     onUserInput: request.onUserInput,
     onEvent,
@@ -186,6 +188,16 @@ export function validateRequest(request) {
   if (request.permissionPolicy !== undefined && !PERMISSION_POLICIES.includes(request.permissionPolicy)) {
     throw new BridgeError(`Unknown --permission-policy "${request.permissionPolicy}". Expected: ${PERMISSION_POLICIES.join(", ")}`, { kind: "usage" });
   }
+  const hasConfig = request.permissionConfig !== undefined;
+  const permissionConfig = hasConfig ? validatePermissionConfig(request.permissionConfig) : undefined;
+  if (hasConfig) {
+    if (request.permissionPolicy !== undefined || request.onPermission !== undefined) {
+      throw new BridgeError("--permission-config cannot be combined with --permission-policy or onPermission.", { kind: "usage" });
+    }
+    if (request.mode === "yolo" || (request.sessionId && !request.mode)) {
+      throw new BridgeError("--permission-config requires a non-yolo mode; continuing a session requires an explicit --mode.", { kind: "usage" });
+    }
+  }
   if (request.trustWorkspaceMcp === true && request.includeWorkspaceMcp === false) {
     throw new BridgeError("--trust-workspace-mcp and --no-workspace-mcp contradict each other.", { kind: "usage" });
   }
@@ -200,6 +212,8 @@ export function validateRequest(request) {
   }
   return {
     ...request,
+    permissionConfig,
+    mode: hasConfig && !request.mode ? "guarded" : request.mode,
     cwd,
     model: request.model ? parseModelSelection(request.model) : undefined,
     // On unless a caller says otherwise; startAgent reads the stored key only for a task.
@@ -432,6 +446,9 @@ export async function executeTask(request, { env = process.env, home, onEvent = 
     // it. Anything else runs with the session's own permission mode.
     planMode = validated.mode === "plan";
     effectiveMode = planMode ? "plan" : session.permissionMode;
+    if (validated.permissionConfig && !["plan", "guarded", "build", "edit"].includes(session.permissionMode)) {
+      throw new BridgeError("--permission-config cannot run in yolo or an unknown effective mode.", { kind: "usage" });
+    }
     // Prompts only arrive during the turn, and the mode is known only now.
     started.sessionState.planMode = planMode;
     events("session", {

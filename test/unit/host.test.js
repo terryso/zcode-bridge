@@ -182,3 +182,24 @@ test("runtime preferences and reply language are answered per scope", async () =
   // The credential request is answered only when the bridge holds a credential (src/account.js).
   assert.equal(Object.keys(setup({ runtimeHeaders: () => ({ headersApplied: false }) }).handlers).length, 5);
 });
+
+test("configured permission decisions are automated, exact, default deny and retain the plan MCP gate", async () => {
+  const list = { version: 1, allow: [{ toolName: "Bash", input: { command: "/usr/bin/true" } }] };
+  let planMode = false;
+  const { handlers, record } = setup({ permissionConfig: list, planMode: () => planMode });
+  const ask = (requestId, toolName, input, reason) => handlers[HOST_REQUEST.permission]({ ...permissionRequest, requestId, toolName, input, reason });
+  assert.equal((await ask("cfg1", "Bash", { command: "/usr/bin/true", description: "check" })).decision, "allow");
+  for (const [i, input] of [{ command: "/usr/bin/true; false" }, { command: "/usr/bin/true && false" }, { command: "/usr/bin/true\nfalse" }, { command: "/usr/bin/true", cwd: "/other" }, { command: "/usr/bin/true", unexpected: undefined }].entries()) {
+    assert.equal((await ask("deny-" + i, "Bash", input)).decision, "deny");
+  }
+  assert.equal((await ask("cfg2", "Write", { command: "/usr/bin/true" })).decision, "deny");
+  planMode = true;
+  assert.deepEqual(await ask("cfg3", "mcp__ws__write", { text: "x" }), { decision: "deny", reason: PLAN_MCP_DENY_REASON });
+  planMode = false;
+  assert.deepEqual(await ask("cfg4", "mcp__ws__write", { text: "x" }, "Plan mode requires approval"), { decision: "deny", reason: PLAN_MCP_DENY_REASON });
+  assert.equal(record.permissions[0].decidedBy, "config");
+  assert.equal(record.permissions.at(-1).decidedBy, "plan");
+  const warnings = permissionWarnings(record.permissions).join("\n");
+  assert.match(warnings, /--permission-config approved 1 tool call/);
+  assert.match(warnings, /--permission-config refused 6 tool calls/);
+});

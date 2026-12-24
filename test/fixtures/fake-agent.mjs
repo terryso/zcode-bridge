@@ -496,13 +496,13 @@ const methods = {
   "session/create": async (params) => {
     const sessionId = params.sessionId ?? "sess_fake";
     const preferences = await reverse("session/requestRuntimePreferences", { sessionId, scope: "runtime-materialization" });
-    memory.modes.set(sessionId, params.mode ?? "build");
+    memory.modes.set(sessionId, process.env.FAKE_AGENT_PERMISSION_MODE ?? params.mode ?? "build");
     memory.creates.push({ method: "session/create", mode: params.mode, mcpServers: params.mcpServers ?? null, model: params.model ?? null, thoughtLevel: params.thoughtLevel ?? null });
     const plan = isPlan(sessionId);
     return {
       session: { sessionId, mode: "build", title: params.title ?? null },
       // Like the real agent: nothing in the snapshot says "plan"; a plan session reads "build".
-      settings: { permission: { mode: plan ? "build" : (params.mode ?? "build") }, mode: { current: "build" }, model: modelSettings(sessionId, "all") },
+      settings: { permission: { mode: process.env.FAKE_AGENT_PERMISSION_MODE ?? (plan ? "build" : (params.mode ?? "build")) }, mode: { current: "build" }, model: modelSettings(sessionId, "all") },
       messages: [],
     };
   },
@@ -572,6 +572,22 @@ const methods = {
   "session/send": async (params, id) => {
     const { sessionId, inputId, content } = params;
     memory.prompts.push(content);
+    if (content === "permission-config probe") {
+      // Only asks the host; this fixture never executes the command.
+      const commands = [
+        { command: "/usr/bin/true", description: "Run the approved check" },
+        { command: "/usr/bin/true; /usr/bin/false" },
+        { command: "/usr/bin/true && /usr/bin/false" },
+        { command: "/usr/bin/true\n/usr/bin/false" },
+        { command: "/usr/bin/true", cwd: "/other" },
+      ];
+      for (const [index, input] of commands.entries()) {
+        memory.permissionAnswers.push(await reverse("interaction/requestPermission", {
+          requestId: `perm_${inputId}_${index}`,
+          sessionId, toolName: "Bash", riskLevel: "high", input, options: [],
+        }));
+      }
+    }
     if (content === "run a dangerous command") {
       // Like the real agent in guarded mode for `rm -rf`: it asks before the call runs, and the
       // turn still ends as success when the answer is no (measured on ZCode 0.18.4).

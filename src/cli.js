@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 import { promisify } from "node:util";
 import { parseArgs, parseTaskArgs } from "./args.js";
+import { loadPermissionConfig } from "./permission-config.js";
 import {
   changeMcpTrust,
   environmentProblems,
@@ -85,6 +86,7 @@ Options for run / start:
                            (default: your ZCode default model — GLM-5.4, so high)
   --thought-level <level>  low | high | max — used when --model carries no $level
   --permission-policy P    allow | deny — answer to permission prompts    (default: allow)
+  --permission-config <file>  Exact JSON rules for permission prompts; unmatched requests denied
   --timeout <sec>          Give up after <sec>; 0 = no limit             (default: 0)
   --mcp-config <file>      Extra MCP servers, {"mcpServers": {...}}
   --no-user-mcp            Do not pass your user-level ZCode MCP servers
@@ -247,6 +249,8 @@ function buildRequest(parsed, text) {
     model: parsed.model,
     thoughtLevel: parsed.thoughtLevel,
     permissionPolicy: parsed.permissionPolicy,
+    // Read before recording/spawning: start persists the validated policy, never an external path.
+    permissionConfig: parsed.permissionConfig !== undefined ? loadPermissionConfig(resolve(parsed.permissionConfig)) : undefined,
     timeoutMs: parsed.timeoutMs,
     // Absolute, because `start` reads it in the worker, whose directory is the task's.
     mcpConfig: parsed.mcpConfig ? resolve(parsed.mcpConfig) : undefined,

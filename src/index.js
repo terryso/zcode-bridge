@@ -48,6 +48,7 @@ export { RunStore, bridgeHome } from "./runs.js";
  *                            models. Honored on a continued session too.
  * @param object.thoughtLevel Reasoning level for the run's model; wins over a level in `model`.
  * @param object.permissionPolicy  "allow" | "deny" for permission prompts (default: allow).
+ * @param object.permissionConfig  Versioned JSON policy object (exclusive with permissionPolicy/onPermission).
  * @param object.onPermission async ({toolName, input, ...}) => "allow" | "deny" — relay prompts to a human.
  * @param object.onUserInput  async ({prompt, questions}) => userInput response — relay AskUserQuestion.
  * @param object.mcpConfig    Extra MCP servers file; includeUserMcp / includeWorkspaceMcp narrow the rest.
@@ -66,7 +67,7 @@ export { RunStore, bridgeHome } from "./runs.js";
 export async function runTask(object, options) {
   return executeTask(
     {
-      permissionPolicy: "allow",
+      permissionPolicy: object.permissionConfig === undefined ? "allow" : undefined,
       ...object,
       mode: object.mode ?? (object.sessionId ? undefined : "guarded"),
     },

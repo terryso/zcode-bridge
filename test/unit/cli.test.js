@@ -931,3 +931,67 @@ test("log --follow ends quietly when the worker wrote the result during the chec
   assert.doesNotMatch(io.output.stdout, /exited without writing a result/);
   assert.doesNotMatch(io.output.stdout, /marked completed but has no result/);
 });
+
+test("permission config invalid requests fail before starting or recording a run", async (t) => {
+  const io = sandbox(t);
+  const file = join(io.root, "list.json");
+  writeFileSync(file, '{"version":1,"allow":[]}');
+  const bad = join(io.root, "invalid.json");
+  writeFileSync(bad, '{"version":1,"allow":[],"allow":[]}');
+  const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
+  for (const command of ["run", "start"]) {
+    for (const args of [
+      ["x", "--permission-config", bad],
+      ["x", "--permission-config", file, "--permission-policy", "allow"],
+      ["x", "--permission-config", file, "--mode", "yolo"],
+      ["x", "--permission-config", file, "--session", "sess_known"],
+      ["x", "--permission-config", join(io.root, "absent.json")],
+    ]) {
+      io.output.stdout = "";
+      assert.equal(await main([command, ...args], io), 2, args.join(" "));
+      assert.equal(json(io).error.kind, "usage");
+    }
+  }
+  assert.deepEqual(store.list(), []);
+});
+
+test("run and start evaluate the same exact policy, and start keeps a snapshot after the file is removed", { timeout: 20_000 }, async (t) => {
+  const io = sandbox(t);
+  const v2 = join(io.root, "zcode-home", ".zcode", "v2");
+  mkdirSync(v2, { recursive: true });
+  writeFileSync(join(v2, "zcode-builtin.json"), "{}\n");
+  writeFileSync(join(v2, "provider_config.json"), "{}\n");
+  const workspace = join(io.root, "ws");
+  mkdirSync(workspace);
+  const env = {
+    ...io.env,
+    ZCODE_CLI_ENTRY: FAKE_AGENT,
+    ZCODE_DATA_BASE_DIR: join(io.root, "zcode-home"),
+    ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: join(v2, "zcode-builtin.json"),
+    ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: join(v2, "provider_config.json"),
+  };
+  const config = { version: 1, allow: [{ toolName: "Bash", input: { command: "/usr/bin/true" } }] };
+  const file = join(io.root, "policy.json");
+  const cwd = process.cwd();
+  t.after(() => process.chdir(cwd));
+  process.chdir(io.root);
+  const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
+  for (const command of ["run", "start"]) {
+    writeFileSync(file, JSON.stringify(config));
+    io.output.stdout = "";
+    assert.equal(await main([command, "permission-config probe", "--cwd", workspace, "--permission-config", "policy.json", "--quiet"], { ...io, env }), 0);
+    const { runId } = json(io);
+    assert.deepEqual(store.readRequest(runId).permissionConfig, config);
+    rmSync(file);
+    if (command === "start") {
+      io.output.stdout = "";
+      assert.equal(await main(["wait", runId, "--compact"], { ...io, env }), 0);
+    }
+    const result = json(io);
+    assert.deepEqual(result.permissions.map(({ decision, decidedBy }) => [decision, decidedBy]), [
+      ["allow", "config"], ["deny", "config"], ["deny", "config"], ["deny", "config"], ["deny", "config"],
+    ]);
+    assert.match(result.warnings.join("\n"), /--permission-config approved 1 tool call/);
+    assert.match(result.warnings.join("\n"), /--permission-config refused 4 tool calls/);
+  }
+});

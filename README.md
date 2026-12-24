@@ -127,6 +127,7 @@ zcode-bridge run "给刚才的改动补一个单元测试" --cwd ~/code/my-repo 
 | `--model <sel>` | `providerId/modelId`，可以加 `$档位`，例如 `bigmodel-api/GLM-5.4$low`。不带 `$档位` 时，GLM-5.4 用 `high`，其他模型用 ZCode 的默认档位。ZCode 自己给 GLM-5.4 的默认是 `max`。不传时用你在 ZCode 里的默认模型。`account:<套餐>/<模型>` 形式的 id 也可以 |
 | `--thought-level <lvl>` | 思考深度，取模型支持的档位。没传 `--model`，或者 `--model` 没带 `$档位` 时生效。两处都写了档位时以 `$档位` 为准 |
 | `--permission-policy <allow\|deny>` | 需要授权的模式下如何应答。默认 `allow` |
+| `--permission-config <file>` | 任务级 JSON 精确授权名单；不匹配则拒绝 |
 | `--timeout <sec>` | 超时后中止任务。`0` 表示不限，这是默认值 |
 | `--mcp-config <file>` | 额外的 MCP server，格式是 `{"mcpServers": {...}}`，按用户级对待。相对路径按执行命令时所在的目录算 |
 | `--no-user-mcp`、`--no-workspace-mcp` | 不带入用户级的 MCP server，或者不带入工作区级的 MCP server |
@@ -265,6 +266,19 @@ EOF
 | `plan` | 只读分析并给出方案。写文件和执行命令被 ZCode 直接拒绝，不经过询问 | 会请求"批准计划"。非只读的 MCP 工具会请求授权 |
 
 需要授权时由 `--permission-policy` 应答。默认的 `allow` 只批准当次，不写入"以后都允许"的规则。传 `deny` 则一律拒绝，拒绝理由会告诉 agent 没有人能批准，请换办法或者如实汇报做不到。所以只把模式改成 `guarded` 拦不住任何操作，确认请求照样被批准，区别只是危险命令有了记录。要真正拦住，还要同时传 `--permission-policy deny`。每次授权请求在结果的 `permissions[]` 和 `warnings` 里各有一条记录。
+
+若只想批准这项任务需要的指定命令，传 `--permission-config <file>`。它与 `--permission-policy` 互斥。新会话默认 `guarded`，不支持 `yolo`；续接时必须显式传非 `yolo` 模式。示例配置（用你审核过的完整命令替换）：
+
+```json
+{"version":1,"allow":[{"toolName":"Bash","input":{"command":"/usr/bin/true"}}]}
+```
+
+```bash
+zcode-bridge start "Run the approved check" --cwd ~/code/my-repo --permission-config ./policy.json
+```
+
+只匹配 `Bash` 的完整输入，比较时忽略请求的顶层 `description`（规则中不允许写该字段）。其他字段、值必须完全相等，不支持前缀、通配符或正则。未匹配的一律拒绝；空名单拒绝全部权限请求。配置在启动前校验并保存快照，后台不重新读文件。自动决定在 `permissions[]` 中标为 `config`，并汇总到 `warnings`。这只处理 ZCode 发给 host 的授权请求，不是操作系统沙盒，也不能约束已被 ZCode 自动允许的操作或命令及脚本的实际副作用。配置不要含密钥，因为会留在本地运行记录里。上述行为通过 mock 协议单测验证，未实测真实 ZCode。
+
 
 另外三条默认值：
 

@@ -18,6 +18,8 @@
 
 需要授权时由策略应答。默认的 `allow` 只批准当次，不写入任何"以后都允许"的规则。每次应答都记录在结果的 `permissions[]` 里。传 `--permission-policy deny` 则一律拒绝。拒绝理由会告诉 agent 没有人能批准，请换办法，或者如实汇报做不到。
 
+任务级 `--permission-config <file>` 可替代 `--permission-policy`，仅逐项批准规则中完整匹配的 Bash 请求（比较时忽略请求顶层 description，其余 JSON 键和值完全相同），其余拒绝。文件先校验、复制到本次 request.json，后台不再读取文件。配置与显式策略、Node onPermission 互斥；不允许 yolo，续接要求显式非 yolo 模式。Plan 的非只读 MCP 拒绝仍优先。决定记录为 config，并在 warnings 汇总。它不提供沙盒，不能约束 ZCode 已允许的操作或脚本实际行为。配置会保存在本地运行记录，请勿包含密钥。以上按 mock 协议测试验证。
+
 所以只把模式改成 `guarded` 拦不住任何操作。确认请求会被自动批准，任务照常进行，区别只是危险命令有了记录。要真正拦住，还要同时传 `--permission-policy deny`。
 
 拒绝不改变这一轮的结果。实测（ZCode 0.18.4）：用 `--mode guarded --permission-policy deny` 拒掉一条 `rm -rf` 之后，agent 没有换命令绕过。它建好了任务里的另一个文件，并在回复里写明目录没有删。这一轮仍然是 `ok: true`、退出码 0。因此每次授权请求在 `warnings` 里都有一条汇总，包括被策略自动批准的一条和被拒绝的一条。经 `onPermission` 由人批准的不算。只看退出码的调用方靠这条汇总发现任务没做完。

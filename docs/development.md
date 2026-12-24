@@ -95,7 +95,7 @@ ZCode Helper (ELECTRON_RUN_AS_NODE) zcode.cjs app-server --stdio
 
 示例在 [README](../README.md) 的"作为 Node 库使用"一节。路径按你克隆的位置写。
 
-`runTask` 解析出的对象与命令行打印的结果文档相同，多一个 `transcript`。新会话默认用 `guarded`，续接的会话不改动模式。`permissionPolicy` 默认 `allow`。`model` 和 `thoughtLevel` 与 `--model` 和 `--thought-level` 同义。`accountModels` 默认 `true`，`false` 即 `--no-account-models`。`credential` 与 `--credential` 同义（`"auto"`、`"login"`、`"api-key"`）。
+`runTask` 解析出的对象与命令行打印的结果文档相同，多一个 `transcript`。新会话默认用 `guarded`，续接的会话不改动模式。`permissionPolicy` 默认 `allow`。也可传入 `permissionConfig`，为与 CLI 文件同样结构的 JSON 对象（不是文件路径），与 `permissionPolicy` 和 `onPermission` 互斥。`model` 和 `thoughtLevel` 与 `--model` 和 `--thought-level` 同义。`accountModels` 默认 `true`，`false` 即 `--no-account-models`。`credential` 与 `--credential` 同义（`"auto"`、`"login"`、`"api-key"`）。
 
 用法问题和环境问题会以 `BridgeError` 抛出（`error.kind`），agent 进程在任务中途退出时也是（`error.kind: "agent-exit"`）。任务本身失败则正常返回 `ok: false`。传入 `signal` 后中止它，任务以 `stopped` 返回。中止时这一轮已经结束的话，返回的是任务自己的结果。
 

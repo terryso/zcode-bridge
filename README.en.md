@@ -127,6 +127,7 @@ Options of `run` and `start`:
 | `--model <sel>` | `providerId/modelId`, optionally with `$level`, for example `bigmodel-api/GLM-5.4$low`. Without `$level`, GLM-5.4 runs at `high` and other models run at ZCode's default level. ZCode's own default for GLM-5.4 is `max`. Without the option, the run uses your default model in ZCode. An id of the form `account:<plan>/<model>` works too |
 | `--thought-level <lvl>` | The reasoning depth, one of the levels the model supports. It applies when `--model` is absent, or when `--model` has no `$level`. When both give a level, `$level` wins |
 | `--permission-policy <allow\|deny>` | How to answer when a mode asks for permission. The default is `allow` |
+| `--permission-config <file>` | Task-level exact JSON permission rules; unmatched requests are denied |
 | `--timeout <sec>` | Stops the task after the timeout. `0` means no limit, and it is the default |
 | `--mcp-config <file>` | Extra MCP servers in the format `{"mcpServers": {...}}`, treated as user-level. A relative path is read from the directory the command runs in |
 | `--no-user-mcp` and `--no-workspace-mcp` | Leave out the user-level MCP servers, or the workspace-level ones |
@@ -265,6 +266,19 @@ Nobody sits in front of a task that the bridge starts to click "Allow". Wherever
 | `plan` | Analyzes read-only and gives a plan. ZCode refuses file writes and commands outright, without asking | It asks to "approve the plan". A non-read-only MCP tool asks for permission |
 
 The policy answers when permission is needed. The default, `allow`, approves only that one request and writes no "always allow" rule. With `--permission-policy deny` every request is refused. The refusal reason tells the agent that nobody can approve it, and to find another way or report honestly that it cannot. Changing only the mode to `guarded` therefore stops nothing. Confirmation requests are approved as before, and the difference is that the dangerous commands are recorded. To stop them, pass `--permission-policy deny` as well. Every permission request has one entry in `permissions[]` and one summary line in `warnings`.
+
+To approve only the specific commands needed by one task, pass `--permission-config <file>`. It is mutually exclusive with `--permission-policy`. New sessions default to `guarded`; `yolo` is not supported, and a continued session requires an explicit non-`yolo` mode. Example config (replace the command with one you reviewed):
+
+```json
+{"version":1,"allow":[{"toolName":"Bash","input":{"command":"/usr/bin/true"}}]}
+```
+
+```bash
+zcode-bridge start "Run the approved check" --cwd ~/code/my-repo --permission-config ./policy.json
+```
+
+Only exact `Bash` inputs match. The top-level request `description` is ignored (it is not allowed in a rule). All other fields and values must match exactly; prefixes, wildcards and regular expressions are not supported. Unmatched requests are denied; an empty list denies every permission request. The config is validated and copied before launch. Background runs do not reread the file. Automated decisions are labeled `config` in `permissions[]` and summarized in `warnings`. This handles permission prompts sent by ZCode to the host. It is not an operating-system sandbox and cannot restrict operations ZCode already permits or the side effects of commands and scripts. Do not include credentials in the config because it is retained in local run records. These behaviors are verified with mock protocol unit tests, not a real ZCode run.
+
 
 Three more defaults:
 

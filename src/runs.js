@@ -2,6 +2,8 @@
 //
 //   request.json   what was asked
 //   status.json    lifecycle (written atomically; safe to poll from another process)
+//   launch.json    launcher-owned PID, separate from worker-owned status
+//   stop.json      durable stop intent when PID has not yet been published
 //   events.ndjson  curated progress events, one JSON object per line
 //   result.json    the final result document (same thing `run`/`wait` print)
 //   worker.log     human-readable progress + agent stderr
@@ -30,6 +32,8 @@ import { BridgeError } from "./protocol.js";
 export const RUN_FILES = {
   request: "request.json",
   status: "status.json",
+  launch: "launch.json",
+  stop: "stop.json",
   events: "events.ndjson",
   result: "result.json",
   log: "worker.log",
@@ -169,6 +173,21 @@ export class RunStore {
     };
   }
 
+  // The launcher never reads/modifies/writes worker-owned status after a successful
+  // spawn. It can publish its PID even after the worker has completed (F6).
+  recordLaunch(runId, pid) {
+    if (!Number.isInteger(pid) || pid <= 0) throw new Error("Invalid worker pid");
+    writeJsonAtomic(this.path(runId, RUN_FILES.launch), { pid });
+  }
+
+  requestStop(runId) {
+    writeJsonAtomic(this.path(runId, RUN_FILES.stop), { requested: true });
+  }
+
+  stopRequested(runId) {
+    return readJson(this.path(runId, RUN_FILES.stop))?.requested === true;
+  }
+
   updateStatus(runId, patch) {
     const current = this.readStatus(runId);
     if (!current) return null;
@@ -196,7 +215,15 @@ export class RunStore {
   }
 
   readStatus(runId) {
-    return readJson(this.path(runId, RUN_FILES.status));
+    const status = readJson(this.path(runId, RUN_FILES.status));
+    if (status && !Array.isArray(status) && status.state === "starting" && status.pid == null) {
+      // A worker can die before publishing its own PID. The separate launch
+      // record lets wait/stop still identify that process; never replace a
+      // worker's state or PID with the launcher's older snapshot.
+      const pid = readJson(this.path(runId, RUN_FILES.launch))?.pid;
+      if (Number.isInteger(pid) && pid > 0) return { ...status, pid };
+    }
+    return status;
   }
 
   readResult(runId) {

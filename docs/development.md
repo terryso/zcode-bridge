@@ -13,7 +13,7 @@ npm run verify:lifecycle              # 形式化检验：TLC 穷举 turn 与后
 
 端到端测试在干净环境里调用真实的 `bin/zcode-bridge`（`PATH=/usr/bin:/bin`，没有桌面端注入的变量），这是外部调用方的真实条件。它会走一遍真实的授信流程：在一个临时目录上授信再撤销，不留下授信记录。它会派一个真实的子代理，角色定义写在临时目录的 `.zcode/agents/` 里，模型是 `account:` id。任务默认用个人账号的额度，但端到端里的任务在机器上存了套餐密钥时都带 `--credential api-key`，不占桌面端在用的那份额度。只有一个用例按默认方式跑，个人账号有没有额度它都成立。在没人点过钥匙串弹窗的机器上，它先等最多 2 分钟。所以整套测试需要套餐密钥那份额度。2026-12-10 带着新用例跑过其中三项（`doctor`、默认凭据、建文件的一次任务），三项都通过。第三项是在 API 密钥的额度恢复之后补跑的。2026-12-10 晚上带着新用例把整套从头到尾跑过一遍，20 个全过，7 分 53 秒。
 
-独立权限回归使用另一个显式开关 `ZCODE_BRIDGE_PERMISSION_E2E=1`，所有任务固定 `--credential login`，不回退 API Key，不加载用户/工作区 MCP；只在测试创建的隔离目录执行无害命令。覆盖后台启动时的配置快照、精确 Bash 允许与未列出请求的拒绝、旧策略显式拒绝与默认允许，以及带配置的 Plan 只读执行。2026-12-24 在 ZCode 桌面版 4.2.1（内置 CLI 0.18.4）上三项通过，约 81 秒；没有重跑上述完整端到端套件。
+独立权限回归使用另一个显式开关 `ZCODE_BRIDGE_PERMISSION_E2E=1`，所有任务固定 `--credential login`，不回退 API Key，不加载用户/工作区 MCP；只在测试创建的隔离目录执行无害命令。覆盖后台启动时的配置快照、精确 Bash 允许与未列出请求的拒绝、旧策略显式拒绝与默认允许，以及带配置的 Plan 只读执行。2026-12-24 在 ZCode 桌面版 4.2.1（内置 CLI 0.18.4）上三项通过，约 81 秒；修复 F5/F6 后再增加真实入口的立即 start/stop（确认 worker 已退出、wait 返回相同终态），复跑 4/4 通过，约 108 秒；没有重跑上述完整端到端套件。
 
 ## 一次任务的流程
 
@@ -45,9 +45,9 @@ ZCode Helper (ELECTRON_RUN_AS_NODE) zcode.cjs app-server --stdio
 
 ## 形式化检验
 
-`npm run verify:lifecycle` 用 TLC（TLA+）穷举两套模型，一是单个 turn 的生命周期，二是 `start`、`wait`、`stop` 与后台进程对 `status.json`、`result.json` 的并发读写。穷举结果再和 `.agents/skills/verify-lifecycle/coverage.json` 里的记录对比：
+`npm run verify:lifecycle` 用 TLC（TLA+）穷举两套模型，一是单个 turn 的生命周期，二是 `start`、`wait`、`stop` 与后台进程对 `status.json`、`result.json`、`launch.json`、`stop.json` 的并发读写。穷举结果再和 `.agents/skills/verify-lifecycle/coverage.json` 里的记录对比：
 
-- 退出码 `0`：与记录一致。记录里有 2 个已知未修复的问题（F5、F6，见 [troubleshooting.md](troubleshooting.md) 的"已知限制"第 13 条），所以输出里有 `BREAKS F5` 和 `F6` 是正常的。
+- 退出码 `0`：与记录一致。F5/F6 于 2026-12-24 修复并保留回归回放；当前已知违规记录为空。
 - 退出码 `1`：出现了记录之外的违规，或者某个已记录的问题不再复现。
 - 退出码 `2`：检验跑不起来。这个检出里没有检验的脚本（克隆下来的仓库就是这样），或者 TLC 或 Java 不可用。检验需要 Java 11 以上，首次运行会下载 `tla2tools.jar` 并校验摘要。
 - 退出码 `3`：被覆盖的源文件自上次记录后改过。先把模型对照代码更新，确认一致后用 `node .agents/skills/verify-lifecycle/scripts/check.mjs --resync` 更新记录。

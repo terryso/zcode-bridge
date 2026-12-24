@@ -163,7 +163,7 @@ When the task text is not quoted and has an option in the middle, what happens d
 | `5` | Stopped by hand, `state: "stopped"` | Nothing to do |
 | `6` | The runId was not found | Use `list` |
 
-`4` and `5` mean that the task was really stopped. A stop request (`stop`, Ctrl-C, SIGTERM, or `--timeout` running out) can arrive after the turn has ended and while the bridge is still finishing. The report and the exit code are then the task's own. They are not changed to `timeout` or `stopped`.
+In a task result, `4` and `5` mean the task was stopped; a command-level timeout (exit code 4) from `wait --timeout` or `stop` does not mean the task ended. If `stop` reports that stopping is unconfirmed, retry `stop` or `wait` rather than treating that timeout as a completed stop. A stop request (`stop`, Ctrl-C, SIGTERM, or `--timeout` running out) can arrive after the turn has ended and while the bridge is still finishing. The report and the exit code are then the task's own. They are not changed to `timeout` or `stopped`.
 
 One case is different. The prompt's turn has ended, and the background tasks that the agent started are still running, so the bridge is waiting for them to report back. `stop` then ends the task as `stopped`. `response` keeps the agent's answer up to that point, so the caller can see how far the task got.
 
@@ -358,7 +358,7 @@ The complete list of 17, with what was measured for each, is in [docs/troublesho
 - A simple task costs about 30,000 to 80,000 tokens per turn, nearly all of it the system prompt as a cache hit. A task that starts subagents costs far more.
 - The wait for background tasks has no upper limit, and it ends with a quiet window of 2.5 s. What was measured is one level of delegation and one complete arena run. The other pstack playbooks and delegation across several levels have not run through the bridge.
 - Verified on macOS only. The protocol can change after a ZCode upgrade, so run `doctor` and `npm test` once after one.
-- Two races are known and not fixed. Each was reproduced on the real code. See [docs/troubleshooting.md](docs/troubleshooting.md).
+- The two startup races (F5/F6) are fixed: the launcher records the PID separately, and an early stop records its intent and waits for confirmation. If neither launcher nor worker publishes the PID, stop reports an unconfirmed timeout after 30 seconds without overwriting the run result. See [docs/troubleshooting.md](docs/troubleshooting.md).
 
 ## Troubleshooting
 
@@ -381,7 +381,7 @@ The complete table and how to read the run records are in [docs/troubleshooting.
 ```bash
 npm test                              # unit tests: no ZCode start, no model call, about 15 s
 ZCODE_BRIDGE_E2E=1 npm run test:e2e   # end to end: starts real ZCode tasks, spends model quota, about 8 min
-ZCODE_BRIDGE_PERMISSION_E2E=1 node --test test/e2e/permission-config.e2e.test.js  # permission regression: personal login quota only
+ZCODE_BRIDGE_PERMISSION_E2E=1 node --test test/e2e/permission-config.e2e.test.js  # permission and start/stop regression: personal login quota only
 npm run verify:lifecycle              # formal check of the lifecycle models, no ZCode start, about 2.5 s
 ```
 

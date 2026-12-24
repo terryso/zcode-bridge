@@ -299,7 +299,6 @@ async function commandRun(argv, ctx) {
   request.runId = run.runId;
   request.resumedFromPlan = resumedFromPlan(store, request);
   process.title = `${RUN_TITLE} ${run.runId}`;
-  store.updateStatus(run.runId, { state: "running", pid: process.pid });
   const reporter = reporterFor(store, run.runId, request, { quiet: parsed.quiet, stderr: ctx.stderr });
 
   // Ctrl-C / SIGTERM: stop the ZCode turn cleanly and still report what happened.
@@ -308,9 +307,16 @@ async function commandRun(argv, ctx) {
   process.once("SIGINT", onSignal);
   process.once("SIGTERM", onSignal);
 
+  // Publish the PID only after the stop handler is installed; an early stop
+  // that could not see the PID leaves a durable intent instead.
+  store.updateStatus(run.runId, { state: "running", pid: process.pid });
+  if (store.stopRequested(run.runId)) controller.abort();
+
   let result;
   try {
-    result = await executeTask(request, { env: ctx.env, onEvent: reporter.onEvent, signal: controller.signal });
+    result = controller.signal.aborted
+      ? { ...errorDocument(new Error("Stop requested before the task started."), { kind: "stopped", exitCode: EXIT.stopped, runId: run.runId }), state: "stopped", resultType: "cancelled" }
+      : await executeTask(request, { env: ctx.env, onEvent: reporter.onEvent, signal: controller.signal });
   } catch (error) {
     result = errorDocument(error, { runId: run.runId });
   } finally {
@@ -349,8 +355,10 @@ async function commandStart(argv, ctx) {
     ctx.emit(document);
     return document.exitCode;
   }
-  // Only the pid: the worker may already have moved the state on to "running".
-  store.updateStatus(run.runId, { pid: child.pid });
+  // A detached worker may already have published running or even completed.
+  // Publish the PID separately; writing status.json from here is a lost-update
+  // race even if the logical patch only contains the PID (F6).
+  store.recordLaunch(run.runId, child.pid);
   ctx.emit({
     runId: run.runId,
     state: store.readStatus(run.runId)?.state ?? "starting",
@@ -479,7 +487,30 @@ async function commandStop(argv, ctx) {
   const runId = resolveRun(store, positionals[0]);
   if (!runId) return notFound(ctx, positionals[0]);
 
-  const status = statusOf(store, runId);
+  let status = statusOf(store, runId);
+  if (status.state === "starting" && !status.pid) {
+    // No PID does not mean no worker (F5). Record the intent before re-reading
+    // status: the worker publishes its PID and then checks the intent, so either
+    // it observes the stop before executing or we can identify and signal it.
+    store.requestStop(runId);
+    const launchDeadline = Date.now() + STOP_GRACE_MS;
+    for (;;) {
+      const result = store.readResult(runId);
+      if (result) return deliver(ctx, result);
+      status = statusOf(store, runId);
+      if (status.pid || status.state !== "starting") break;
+      if (Date.now() >= launchDeadline) {
+        // Like wait --timeout, this is a command timeout, not a task result.
+        // Do not finalize a run whose launcher/worker has not identified itself.
+        const document = errorDocument(new Error(
+          `Run ${runId} has a recorded stop request, but its worker has not published a pid. Stop is not confirmed; call stop or wait again.`,
+        ), { kind: "timeout", runId });
+        ctx.emit(document);
+        return document.exitCode;
+      }
+      await sleep(POLL_MS);
+    }
+  }
   if (FINAL_STATES.includes(status.state) || !ownerAlive(status)) {
     // Also false for a pid another process has by now: that one is never signalled.
     const result = store.readResult(runId);
@@ -495,7 +526,11 @@ async function commandStop(argv, ctx) {
 
   // The worker turns SIGTERM into `session/stop`, waits for the turn to end as
   // "cancelled", writes result.json and exits.
-  process.kill(status.pid, "SIGTERM");
+  try {
+    process.kill(status.pid, "SIGTERM");
+  } catch (error) {
+    if (error.code !== "ESRCH") throw error; // worker may have exited after the probe
+  }
   const deadline = Date.now() + STOP_GRACE_MS;
   while (Date.now() < deadline) {
     const result = store.readResult(runId);
@@ -505,8 +540,12 @@ async function commandStop(argv, ctx) {
   }
   let killed = false;
   if (ownerAlive(status)) {
-    process.kill(status.pid, "SIGKILL");
-    killed = true;
+    try {
+      process.kill(status.pid, "SIGKILL");
+      killed = true;
+    } catch (error) {
+      if (error.code !== "ESRCH") throw error;
+    }
     // The worker writes nothing once the kill has landed, and only then is the reading below final.
     for (let waited = 0; waited < KILL_WAIT_MS && isProcessAlive(status.pid); waited += POLL_MS) {
       await sleep(POLL_MS);
@@ -518,12 +557,22 @@ async function commandStop(argv, ctx) {
   // result with the error document below).
   const written = store.readResult(runId);
   if (written) return deliver(ctx, written);
+  if (ownerAlive(status)) {
+    const document = errorDocument(new Error(
+      `Run ${runId} has been asked to stop, but its worker is still present. Stop is not confirmed; call stop or wait again.`,
+    ), { kind: "timeout", runId });
+    ctx.emit(document);
+    return document.exitCode;
+  }
+  // The worker may have written its result while the last liveness probe ran.
+  const finalResult = store.readResult(runId);
+  if (finalResult) return deliver(ctx, finalResult);
   // A worker that is still starting has no handler for the signal yet and dies on the spot
   // (measured 2026-12-11: `stop` right after `start`).
   const message = killed
     ? `Run ${runId} did not stop within ${Math.round(STOP_GRACE_MS / 1000)} s and was killed.`
     : `Run ${runId} was asked to stop, and its worker exited without writing a result.`;
-  const document = errorDocument(new Error(message), { kind: "stopped", exitCode: EXIT.stopped, runId });
+  const document = { ...errorDocument(new Error(message), { kind: "stopped", exitCode: EXIT.stopped, runId }), state: "stopped", resultType: "cancelled" };
   finalizeRun(store, runId, document);
   ctx.emit(document);
   return document.exitCode;

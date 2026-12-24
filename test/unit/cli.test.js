@@ -425,6 +425,95 @@ test("wait ends on a record whose pid another process has, and says so", async (
   assert.equal(store.readStatus(run.runId).state, "failed");
 });
 
+test("F5: stop received before the worker PID waits and does not publish a false result", { timeout: 10_000 }, async (t) => {
+  const io = sandbox(t);
+  const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
+  const run = store.create({ text: "launching", cwd: io.root });
+  const pid = orphanWorker(io, run.runId);
+  // Force stop into the same window found by TLC: a real, identifiable worker
+  // exists, but neither the launcher nor the worker has published its pid yet.
+  const publish = setTimeout(() => store.updateStatus(run.runId, { state: "running", pid }), 100);
+  t.after(() => clearTimeout(publish));
+  const code = await main(["stop", run.runId], io);
+  assert.equal(code, 5, io.output.stdout);
+  assert.equal(isProcessAlive(pid), false, "the worker really stopped");
+  assert.equal(store.readResult(run.runId).error.kind, "stopped");
+  assert.equal(store.readResult(run.runId).state, "stopped");
+  assert.equal(store.readResult(run.runId).resultType, "cancelled");
+});
+
+test("F5: startup timeout leaves a stop intent, never a terminal result; late worker cancels without model", (t) => {
+  // Use async below; mocked clock makes the startup's 30 seconds deterministic.
+  const io = sandbox(t);
+  const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
+  const run = store.create({ text: "late worker", cwd: io.root });
+  const originalNow = Date.now;
+  const start = originalNow();
+  let calls = 0;
+  Date.now = () => calls++ === 0 ? start : start + 31_000;
+  return main(["stop", run.runId], io).then((code) => {
+    Date.now = originalNow;
+    assert.equal(code, 4);
+    assert.match(json(io).error.message, /Stop is not confirmed/);
+    assert.equal(store.readResult(run.runId), null, "timeout is not a run result");
+    assert.equal(store.readStatus(run.runId).state, "starting");
+    assert.equal(store.stopRequested(run.runId), true);
+    // Actual worker, empty provider environment: if it tried to launch an agent
+    // it would fail with environment error, not a deliberately stopped result.
+    const worker = fileURLToPath(new URL("../../src/worker.js", import.meta.url));
+    const late = spawnSync(process.execPath, [worker, run.runId], {
+      env: withoutProvider(io.env), encoding: "utf8", timeout: 10_000,
+    });
+    assert.equal(late.status, 5, late.stderr);
+    assert.equal(store.readStatus(run.runId).state, "stopped");
+    assert.equal(store.readResult(run.runId).state, "stopped");
+    assert.equal(store.readResult(run.runId).resultType, "cancelled");
+    assert.equal(store.readEvents(run.runId).some((e) => e.type === "session"), false);
+  }).finally(() => { Date.now = originalNow; });
+});
+
+test("F6: launch PID identifies a worker before it writes status, including a worker that crashed", async (t) => {
+  const io = sandbox(t);
+  const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
+  const run = store.create({ text: "crashed during boot", cwd: io.root });
+  store.recordLaunch(run.runId, 2147483646);
+  assert.deepEqual([store.readStatus(run.runId).state, store.readStatus(run.runId).pid], ["starting", 2147483646]);
+  assert.equal(JSON.parse(readFileSync(run.files.status, "utf8")).pid, null);
+  assert.equal(await main(["wait", run.runId], io), 1);
+  assert.equal(json(io).error.kind, "worker-lost");
+  assert.equal(store.readStatus(run.runId).state, "failed");
+});
+
+test("F6: a real start publishing PID after its worker finished cannot rewind status", { timeout: 10_000 }, async (t) => {
+  const io = sandbox(t);
+  const original = RunStore.prototype.recordLaunch;
+  let checked = false;
+  RunStore.prototype.recordLaunch = function (runId, pid) {
+    if (this.home !== io.env.ZCODE_BRIDGE_HOME) return original.call(this, runId, pid);
+    // The worker uses an empty provider directory, so it fails fast without
+    // starting ZCode. Block the launcher just before the separate PID write,
+    // not the worker, to deterministically reproduce the dangerous ordering.
+    for (let i = 0; i < 1000 && this.readStatus(runId)?.state !== "failed"; i += 1) sleepSync(5);
+    assert.equal(this.readStatus(runId).state, "failed");
+    const before = readFileSync(this.path(runId, "status.json"), "utf8");
+    original.call(this, runId, pid);
+    assert.equal(readFileSync(this.path(runId, "status.json"), "utf8"), before);
+    checked = true;
+  };
+  try {
+    assert.equal(await main(["start", "fast failing worker", "--cwd", io.root], { ...io, env: withoutProvider(io.env) }), 0);
+  } finally {
+    RunStore.prototype.recordLaunch = original;
+  }
+  assert.equal(checked, true, "the actual launcher called recordLaunch");
+  const started = json(io);
+  assert.equal(started.state, "failed");
+  const store = new RunStore({ home: io.env.ZCODE_BRIDGE_HOME });
+  assert.equal(store.readStatus(started.runId).state, "failed");
+  assert.ok(store.readStatus(started.runId).finishedAt);
+  assert.equal(store.readResult(started.runId).error.kind, "environment");
+});
+
 test("stop still stops the worker of a run that is running", { timeout: 20_000 }, async (t) => {
   const io = sandbox(t);
   const v2 = join(io.root, "zcode-home", ".zcode", "v2");

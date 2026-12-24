@@ -9,7 +9,9 @@
 ```
 ~/.zcode-bridge/runs/<runId>/
   request.json   任务请求
-  status.json    生命周期状态（原子写入，可从别的进程轮询）
+  status.json    生命周期状态（worker 原子写入）
+  launch.json    独立的启动 PID 记录（start 写入）
+  stop.json      PID 尚未登记时的中止意图（stop 写入）
   events.ndjson  进度事件，一行一个 JSON
   worker.log     可读的进度日志 + agent 的 stderr
   result.json    最终结果（含 transcript）
@@ -71,9 +73,9 @@
 10. 插件钩子可能在任务目录留下文件。例如已安装的 video-agent-kit 插件会在会话启动时于工作目录创建 `.video_agent/`。
 11. 桥接没法列出它自己解析不了的工作区 MCP 声明。桥接只认 `<cwd>/.zcode/config.json`、`<cwd>/zcode.json`、`.agents/mcp.json` 这几个文件。若 ZCode 还从别处读到了工作区声明，那条声明不会被带入，也不会出现在 `warnings` 里。`mcp status` 看到的是 ZCode 自己的完整视图。
 12. 只在 macOS 上验证过。ZCode 升级后协议可能变化，升级后先跑一次 `doctor` 和 `npm test`。认进程靠 `/bin/ps`：这个文件不存在的系统上，运行还在进行时 `status`、`wait`、`stop`、`show` 和 `log --follow` 会报错（按源码，未实测）。
-13. 两个竞态已知未修，由形式化检验发现（编号 F5、F6，记录在 `.agents/skills/verify-lifecycle/coverage.json`，不随仓库发布），都已在真实代码上复现：
-    - 后台进程刚启动、还没把 `pid` 写进 `status.json` 时执行 `stop`，`stop` 会报错退出而后台进程继续跑。经命令行调用很难落进这个窗口：实测 8 次 `start` 后立即 `stop`（两条命令合计约 1.2 秒），`stop` 都拿到了 `pid`。
-    - `start` 把 `pid` 写回 `status.json` 时，后台进程可能已经写了自己的状态，这一写把它拉回 `starting`。后台进程那时已经跑完的话，状态就停在 `starting`：任务在 `list` 里一直显示启动中，也不会被清理。窗口只有一次文件读写的工夫，只能靠人为交错复现。
+13. F5、F6 两个启动竞态于 2026-12-24 修复（确定性交错测试和 TLC 回放）：
+    - F5：尚未登记 PID 时 `stop` 不能断言任务未运行。现在先原子写入 `stop.json`，再重读结果及状态，等待 PID 或已有结果。worker 登记 PID 后、执行任务前检查中止意图；若仍无法确认，最多等待 30 秒，退出码 4，不写入 `result.json` 或终态。用户可再次调用 `stop` 或 `wait --timeout`。若启动方和 worker 均在写 PID 前崩溃，该记录可能仍为 starting，不能把超时误认为已停止。
+    - F6：`start` 不再对 `status.json` 做读改写，独立写入 `launch.json`。worker 自己登记 PID 和生命周期状态；读状态时只在 starting 且自身 PID 尚缺失时用启动 PID。后到的启动记录不会把 running 或 completed 拉回 starting，也不会丢失 sessionId、finishedAt。通过 CLI 查看合并后的状态。若多份安装共用同一运行记录目录，先结束在跑的任务并把每份 CLI 更新到本版；旧版不读独立的启动 PID 和中止意图。
 
     原来的两条（F4）2026-12-11 已修：`wait` 或 `stop` 刚读到"还没有结果"，后台进程恰好写出结果并退出，命令按先前那次读下结论，把错误文档盖在真实结果上。现在 `wait`、`stop` 和 `log --follow` 在探到进程已经不在之后先再读一次结果。这个窗口原先只有一次 `kill(pid, 0)` 的工夫。同一天为了让 `stop` 不向占了 pid 的别的进程发信号，探进程改成读 `ps` 的输出，一次约 10 毫秒，窗口随之变宽：实测后台任务 80 次里 4 次 `wait` 把已完成的结果答成 `worker-lost`，用 `run` 启动的任务 `stop` 12 次，12 次真实结果被盖掉。
 

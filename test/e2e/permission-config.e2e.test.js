@@ -21,7 +21,7 @@ function isolated(body) {
     "--cwd", cwd, "--credential", "login", "--no-user-mcp", "--no-workspace-mcp",
     "--thought-level", "low", "--timeout", "120",
   ];
-  const bridge = (args) => {
+  const bridge = (args, expectedCode = 0) => {
     const run = spawnSync(BIN, args, {
       cwd, encoding: "utf8", timeout: 330_000,
       env: {
@@ -31,7 +31,7 @@ function isolated(body) {
       },
     });
     assert.ifError(run.error);
-    assert.equal(run.status, 0, run.stderr || run.stdout);
+    assert.equal(run.status, expectedCode, run.stderr || run.stdout);
     return JSON.parse(run.stdout);
   };
   try {
@@ -121,5 +121,25 @@ test("plan with permission config remains read-only", opts, () => isolated(
     for (const question of result.questions.filter((q) => q.kind === "plan_approval")) {
       assert.equal(question.resolution, "plan-returned");
     }
+  },
+));
+
+
+test("lifecycle: immediate stop after background start cannot leave an active worker", opts, () => isolated(
+  ({ cwd, bridge, taskOptions }) => {
+    const started = bridge([
+      "start", "Wait for further instructions. Do not change any files, run tools, or call subagents.",
+      "--mode", "build", "--permission-policy", "deny", ...taskOptions,
+    ]);
+    const result = bridge(["stop", started.runId], 5);
+    assert.equal(result.state, "stopped");
+    assert.equal(result.resultType, "cancelled");
+    const status = bridge(["status", started.runId]);
+    assert.equal(status.alive, false);
+    assert.equal(status.state, "stopped");
+    assert.deepEqual(status.result, result);
+    assert.equal(bridge(["wait", started.runId], 5).state, "stopped");
+    // An early stop might never call a model; any model calls must be login-only.
+    if (result.credentialSources?.length) assert.deepEqual(result.credentialSources, ["login"]);
   },
 ));

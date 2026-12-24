@@ -70,6 +70,20 @@ test("a run directory holds request, status, events and result", (t) => {
   assert.equal(store.exists("missing"), false);
 });
 
+test("F6: launcher publishes its pid independently of committed worker state", (t) => {
+  const { store } = storeWithClock(t);
+  const run = store.create({ text: "fast worker", cwd: "/tmp" });
+  store.updateStatus(run.runId, { state: "running", pid: 4242, sessionId: "sess_1" });
+  store.writeResult(run.runId, { state: "completed", ok: true });
+  store.updateStatus(run.runId, { state: "completed", finishedAt: store.now().toISOString() });
+  const finalStatus = readFileSync(run.files.status, "utf8");
+  store.recordLaunch(run.runId, 4242);
+  assert.equal(readFileSync(run.files.status, "utf8"), finalStatus, "launcher must never write status.json");
+  assert.equal(store.readStatus(run.runId).state, "completed");
+  assert.equal(store.readStatus(run.runId).sessionId, "sess_1");
+  assert.equal(store.readResult(run.runId).ok, true);
+});
+
 test("list is newest first and cleanup only removes old, finished runs", (t) => {
   const { store, advance } = storeWithClock(t);
   const older = store.create({ text: "older", cwd: "/a" });

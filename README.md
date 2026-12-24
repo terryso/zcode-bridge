@@ -163,7 +163,7 @@ EOF
 | `5` | 被手动中止，`state: "stopped"` | 无 |
 | `6` | 找不到该 runId | 用 `list` 查 |
 
-`4` 和 `5` 表示任务真的被中止了。中止请求（`stop`、Ctrl-C、SIGTERM、`--timeout` 到点）到达时，如果这一轮已经结束、桥接还在收尾，报告和退出码都是任务自己的，不会被改成 `timeout` 或 `stopped`。
+任务结果里的 `4` 和 `5` 表示任务被中止了；但 `wait --timeout` 或 `stop` 自身等待超时的退出码 4 不代表任务结束。若 `stop` 提示未确认，重试 `stop` 或 `wait`，不要把该命令超时当成已停止。中止请求（`stop`、Ctrl-C、SIGTERM、`--timeout` 到点）到达时，如果这一轮已经结束、桥接还在收尾，报告和退出码都是任务自己的，不会被改成 `timeout` 或 `stopped`。
 
 有一个例外。提示词那一轮已经结束、agent 派出的后台任务还在跑时（桥接在等它们回报），`stop` 让任务以 `stopped` 收尾。`response` 保留 agent 到那时为止的回答，调用方由此知道任务进行到了哪一步。
 
@@ -358,7 +358,7 @@ agent 的 shell 继承桥接进程的 `PATH`。调用方的环境很干净时（
 - 一轮简单任务约 3 万到 8 万 token，绝大部分是缓存命中的系统提示。会派子代理的任务贵得多。
 - 后台任务的等待没有上限，以 2.5 秒的安静窗口收尾。实测过的范围是单层委派和一次完整的 arena 运行。pstack 的其它剧本和多层委派没有经桥接跑过。
 - 只在 macOS 上验证过。ZCode 升级后协议可能变化，升级后先跑一次 `doctor` 和 `npm test`。
-- 两个竞态已知未修，都已在真实代码上复现，见 [docs/troubleshooting.md](docs/troubleshooting.md)。
+- F5/F6 两个启动竞态已修：启动方单独记录 PID，早到的 stop 保留取消意图并等待确认。若启动进程和 worker 均未能登记 PID，stop 等待 30 秒后返回未确认超时，不覆盖运行结果。见 [docs/troubleshooting.md](docs/troubleshooting.md)。
 
 ## 故障排查
 
@@ -381,7 +381,7 @@ agent 的 shell 继承桥接进程的 `PATH`。调用方的环境很干净时（
 ```bash
 npm test                              # 单元测试：不启动 ZCode、不调模型，约 15 秒
 ZCODE_BRIDGE_E2E=1 npm run test:e2e   # 端到端：真实启动 ZCode 任务，消耗模型额度和套餐用量，约 8 分钟
-ZCODE_BRIDGE_PERMISSION_E2E=1 node --test test/e2e/permission-config.e2e.test.js  # 权限回归：仅个人登录套餐，消耗额度
+ZCODE_BRIDGE_PERMISSION_E2E=1 node --test test/e2e/permission-config.e2e.test.js  # 权限与启停回归：仅个人登录套餐，消耗额度
 npm run verify:lifecycle              # 形式化检验，不启动 ZCode，约 2.5 秒
 ```
 

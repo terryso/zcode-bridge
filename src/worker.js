@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { executeTask, resumedFromPlan } from "./bridge.js";
 import { RunStore, bridgeHome, isRunId } from "./runs.js";
 import { createReporter } from "./reporter.js";
-import { errorDocument } from "./result.js";
+import { errorDocument, EXIT } from "./result.js";
 
 export async function runWorker(runId, { env = process.env } = {}) {
   const store = new RunStore({ home: bridgeHome(env) });
@@ -30,6 +30,9 @@ export async function runWorker(runId, { env = process.env } = {}) {
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, () => onStop(signal));
 
   store.updateStatus(runId, { state: "running", pid: process.pid });
+  // The stop intent is written before the caller re-reads the published PID.
+  // Therefore it cannot slip between this check and a subsequent stop signal.
+  if (store.stopRequested(runId)) onStop("early stop request");
   const reporter = createReporter({
     appendEvents: (events) => store.appendEvents(runId, events),
     log,
@@ -38,7 +41,9 @@ export async function runWorker(runId, { env = process.env } = {}) {
 
   let result;
   try {
-    result = await executeTask(request, { env, onEvent: reporter.onEvent, signal: controller.signal });
+    result = controller.signal.aborted
+      ? { ...errorDocument(new Error("Stop requested before the task started."), { kind: "stopped", exitCode: EXIT.stopped, runId }), state: "stopped", resultType: "cancelled" }
+      : await executeTask(request, { env, onEvent: reporter.onEvent, signal: controller.signal });
   } catch (error) {
     result = errorDocument(error, { runId });
   }

@@ -82,7 +82,7 @@ test("list is newest first and cleanup only removes old, finished runs", (t) => 
   );
   assert.equal(store.latest(), running.runId);
 
-  store.updateStatus(older.runId, { state: "completed", finishedAt: new Date().toISOString() });
+  store.updateStatus(older.runId, { state: "completed", finishedAt: store.now().toISOString() });
   store.writeResult(older.runId, { state: "completed", ok: true });
   assert.equal(store.list().find((run) => run.runId === older.runId).hasResult, true);
 

@@ -107,6 +107,9 @@ Seven rules for an agent:
 | `start [text] [options]` | Runs a task in the background and returns `runId` at once |
 | `wait [runId] [--timeout S]` | Waits for a background task and prints the result. Without a runId it takes the latest run |
 | `status [runId]` | The current state and the latest progress. A finished run includes its result |
+| `answer <runId> <questionId> [-]` | Submit the exact option value on stdin to a current pending question |
+| `approve <runId> <approvalId>` | Explicitly approve the displayed one-time Bash request |
+| `deny <runId> <approvalId>` | Deny the displayed request |
 | `log [runId] [--follow] [--tail N]` | Shows progress as plain text. `--follow` keeps following |
 | `stop [runId]` | Stops the task, and the agent ends as "cancelled". If the task ended before `stop` arrived, `stop` prints the task's own result and does not relabel it as "stopped". When the process that ran the task is already gone, `stop` signals no process, not even one that has taken over its pid |
 | `list [--limit N]` | Recent runs, newest first |
@@ -126,6 +129,8 @@ Options of `run` and `start`:
 | `--session <id>` | Continues an existing session instead of creating one |
 | `--model <sel>` | `providerId/modelId`, optionally with `$level`, for example `bigmodel-api/GLM-5.4$low`. Without `$level`, GLM-5.4 runs at `high` and other models run at ZCode's default level. ZCode's own default for GLM-5.4 is `max`. Without the option, the run uses your default model in ZCode. An id of the form `account:<plan>/<model>` works too |
 | `--thought-level <lvl>` | The reasoning depth, one of the levels the model supports. It applies when `--model` is absent, or when `--model` has no `$level`. When both give a level, `$level` wins |
+| `--interactive` | In a new session, wait for a local caller on ordinary questions and safely displayed Bash approvals; never approve automatically |
+| `--interaction-timeout <sec>` | Local deadline for an active request, default 120 seconds, maximum 240 seconds |
 | `--permission-policy <allow\|deny>` | How to answer when a mode asks for permission. The default is `allow` |
 | `--permission-config <file>` | Task-level exact JSON permission rules; unmatched requests are denied |
 | `--timeout <sec>` | Stops the task after the timeout. `0` means no limit, and it is the default |
@@ -150,6 +155,21 @@ EOF
 ```
 
 When the task text is not quoted and has an option in the middle, what happens depends on the option. An option with a value takes the word after it as that value: measured, `run fix the --reply-language handling` ran the task "fix the" with the reply language set to "handling", exit code 0. When words follow an option that takes no value (`run fix the --quiet flag`), the command refuses to run: it cannot tell whether those words are text or options, and shortening the text without a word would run a different task. When the text has a word that starts with `--`, pass the text as one quoted argument, use `--file`, or put the options before the text.
+
+Interact with the original turn (verified with the fake app-server, not yet on real ZCode):
+
+```bash
+zcode-bridge start --interactive --mode plan --timeout 300 "Ask what to analyze before making a plan"
+zcode-bridge status "$runId"
+printf '%s\n' '<exact option.value>' | zcode-bridge answer "$runId" "$questionId"
+zcode-bridge wait "$runId"
+```
+
+`status.pending` shows local IDs, deadlines, and choices for the active session and turn. Ordinary questions give `waiting_for_input`; Bash approval gives `waiting_for_approval`. Answer each question separately. Only a complete batch submits a single answer to the original reverse RPC. `staged` means held in memory; `submitted` means the owner accepted the decision, not that the server or model consumed it. Obtain explicit user consent for approvals and use `approve` or `deny`. Incomplete or unknown requests, plan approvals, MCP forms, unverified child sessions, and background reporting turns never gain approval or guessed answers. Plan mode returns the plan without starting implementation.
+
+Interaction is available only in new sessions and cannot be combined with permission policies, permission config, `yolo`, or workspace trust changes. It controls requests that reach the host, not a sandbox. The run disables automatic question resolution through runtime preferences (without writing desktop settings); its local deadline cancels or denies conservatively. For `account:` models the credential is fixed: `login` by default, or explicit `api-key`. An implicit non-account model or unavailable requested source is refused before sending; choose other providers explicitly. `auto` is refused, and a 1308 failure cannot resend the prompt. Send only non-secret options on stdin. Interactive wire records carry frame metadata only; live text and agent stderr are omitted.
+
+After the original turn ends, expires, or loses its owner, no pending control route remains. Unfinished safe questions are recorded as `deferredQuestions` (`disposition: continuation_unavailable`), with `continuation.available: false`. ZCode does not yet have a verified latest durable turn anchor and expected-turn send interface. There is no `steer` or `continue`; the bridge never starts a new turn or automatically retries. Ordinary `--session` is the existing command to explicitly start a different turn, not interaction recovery.
 
 ### Exit codes
 

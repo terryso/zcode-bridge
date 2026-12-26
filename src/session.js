@@ -306,7 +306,7 @@ function createTelemetry({ sessionId, onEvent }) {
  * A stop, a timeout and the agent exiting mean here what they mean during the prompt's own turn.
  */
 export async function runTurn(client, {
-  sessionId, cwd, text, inputId, timeoutMs = 0, signal, onEvent = () => {},
+  sessionId, cwd, text, inputId, timeoutMs = 0, signal, onEvent = () => {}, interaction,
   quietMs = BACKGROUND_QUIET_MS, pollMs = BACKGROUND_POLL_MS,
 }) {
   await client.request("session/subscribe", { sessionId, deliveryKind: DELIVERY_KIND });
@@ -546,6 +546,9 @@ export async function runTurn(client, {
         const own =
           payload.inputId === inputId || (payload.inputId === undefined && turn.turnId === undefined && !ownTurnEnded);
         if (payload.messageId) turn.parentMessageIds.add(payload.messageId);
+        // Only the original input can prove the origin of a request that omits
+        // turnId. Background follow-up controls remain fail-closed.
+        if (own && payload.inputId === inputId) interaction?.begin(sessionId, params.turnId);
         if (!own) {
           follow.active = params.turnId;
           // A stop that landed before this turn was announced found no turn to stop. This is the
@@ -629,6 +632,7 @@ export async function runTurn(client, {
       }
       case "turn.completed":
       case "turn.failed": {
+        interaction?.end(params.turnId, params.type === "turn.failed" ? "turn-failed" : "turn-ended");
         const mine =
           (payload.inputId !== undefined && payload.inputId === inputId) ||
           (turn.turnId !== undefined && params.turnId === turn.turnId) ||
@@ -651,12 +655,16 @@ export async function runTurn(client, {
   client.on("notification", onNotification);
 
   const onAbort = () => {
+    interaction?.close("stopped");
     stopReason ??= "stopped";
     void requestStop();
   };
   signal?.addEventListener("abort", onAbort, { once: true });
   // Once a stop is in flight, the agent going away ends the wait exactly like the grace timer.
-  const onExit = (exit) => (stopRequested ? forceEnd() : agentGone(exit));
+  const onExit = (exit) => {
+    interaction?.close("owner-lost");
+    return stopRequested ? forceEnd() : agentGone(exit);
+  };
   client.on("exit", onExit);
 
   try {
@@ -669,6 +677,7 @@ export async function runTurn(client, {
     if (timeoutMs > 0) {
       timers.push(
         setTimeout(() => {
+          interaction?.close("timeout");
           stopReason ??= "timeout";
           onEvent("timeout", { timeoutMs });
           void requestStop();
@@ -711,6 +720,7 @@ export async function runTurn(client, {
     }
     throw error;
   } finally {
+    interaction?.close("turn-ended");
     signal?.removeEventListener("abort", onAbort);
     for (const timer of timers) clearTimeout(timer);
     client.off("notification", onNotification);

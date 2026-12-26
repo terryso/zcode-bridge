@@ -22,10 +22,10 @@ export function readDesktopSettings(settingsFile) {
  * Answer to the agent's `session/requestRuntimePreferences` reverse request.
  * The schema is strict: only these keys may be present.
  */
-export function runtimePreferences(settings, { memoryEnabled, nativeSearchEnhancementsEnabled } = {}) {
+export function runtimePreferences(settings, { memoryEnabled, nativeSearchEnhancementsEnabled, interactive } = {}) {
   const s = settings ?? {};
   return {
-    askUserQuestionAutoResolutionEnabled: s.askUserQuestionAutoResolutionEnabled !== false,
+    askUserQuestionAutoResolutionEnabled: interactive ? false : s.askUserQuestionAutoResolutionEnabled !== false,
     nativeSearchEnhancementsEnabled:
       nativeSearchEnhancementsEnabled ?? (s.nativeSearchEnhancementsEnabled !== false),
     toolSearchMode: TOOL_SEARCH_MODES.includes(s.toolSearchMode) ? s.toolSearchMode : "off",

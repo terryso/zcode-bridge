@@ -100,7 +100,7 @@ const reverse = (method, params) =>
 const pendingReverse = new Map();
 
 // What the fake agent remembers between requests; tests read it back through `session/last`.
-const memory = { modes: new Map(), trusted: new Set(), trustCalls: [], mcpLists: [], creates: [], permissionAnswers: [], order: [], accountConfigs: [], headerAnswers: [], modelCalls: [], prompts: [] };
+const memory = { modes: new Map(), trusted: new Set(), trustCalls: [], mcpLists: [], creates: [], permissionAnswers: [], order: [], accountConfigs: [], headerAnswers: [], modelCalls: [], prompts: [], runtimePreferences: [] };
 /** Tests live in another process: mirror what the agent remembers into FAKE_AGENT_STATE. */
 // Every bridge call starts a fresh agent process; real trust outlives a process, so the fake
 // agent reloads what the previous one remembered.
@@ -108,7 +108,7 @@ if (process.env.FAKE_AGENT_STATE) {
   try {
     const saved = JSON.parse(readFileSync(process.env.FAKE_AGENT_STATE, "utf8"));
     for (const name of saved.trusted ?? []) memory.trusted.add(name);
-    for (const key of ["trustCalls", "mcpLists", "creates", "permissionAnswers", "order", "accountConfigs", "headerAnswers", "modelCalls", "prompts"]) memory[key].push(...(saved[key] ?? []));
+    for (const key of ["trustCalls", "mcpLists", "creates", "permissionAnswers", "order", "accountConfigs", "headerAnswers", "modelCalls", "prompts", "runtimePreferences"]) memory[key].push(...(saved[key] ?? []));
     for (const [sessionId, mode] of Object.entries(saved.modes ?? {})) memory.modes.set(sessionId, mode);
   } catch {
     // first process: nothing to remember yet
@@ -496,6 +496,7 @@ const methods = {
   "session/create": async (params) => {
     const sessionId = params.sessionId ?? "sess_fake";
     const preferences = await reverse("session/requestRuntimePreferences", { sessionId, scope: "runtime-materialization" });
+    memory.runtimePreferences.push(preferences);
     memory.modes.set(sessionId, process.env.FAKE_AGENT_PERMISSION_MODE ?? params.mode ?? "build");
     memory.creates.push({ method: "session/create", mode: params.mode, mcpServers: params.mcpServers ?? null, model: params.model ?? null, thoughtLevel: params.thoughtLevel ?? null });
     const plan = isPlan(sessionId);
@@ -572,6 +573,100 @@ const methods = {
   "session/send": async (params, id) => {
     const { sessionId, inputId, content } = params;
     memory.prompts.push(content);
+    if (content.startsWith("interactive fixture ")) {
+      const variant = content.slice("interactive fixture ".length);
+      activeTurnId = "turn_1";
+      reply(id, { sessionId, accepted: true });
+      event(sessionId, "turn_1", "turn.started", { inputId, messageId: `user_${inputId}` });
+      const finish = (response) => {
+        activeTurnId = null;
+        event(sessionId, "turn_1", "turn.completed", { inputId, response, resultType: "success", durationMs: 1, usage: { modelRequestCount: 1 } });
+        persist();
+      };
+      const q = {
+        requestId: `ask_${inputId}`, sessionId, toolName: "AskUserQuestion", prompt: "Choose two fictitious options",
+        questions: [{ question: "Which color?", header: "Color", options: [{ value: "fake-choice-red-239", label: "Red" }, { value: "blue-choice-450", label: "Blue" }] },
+          { question: "Which title?", header: "Title", options: [{ value: "alpha-choice-781", label: "Alpha" }, { value: "beta-choice-992", label: "Beta" }] }],
+      };
+      if (["approval", "approval-deny", "approval-expire"].includes(variant)) {
+        const perm = { requestId: `perm_${inputId}`, sessionId, toolName: "Bash", riskLevel: "high", reason: "Example approval", input: { command: "fake-readonly-check" }, options: [] };
+        const responses = await Promise.all([reverse("interaction/requestPermission", perm), reverse("interaction/requestPermission", perm)]);
+        const approved = responses.every((answer) => answer.decision === "allow");
+        memory.permissionAnswers.push(...responses);
+        finish(approved ? "APPROVAL_PROOF_89" : "DENIAL_PROOF_74");
+        return;
+      }
+      if (variant === "plan-mcp") {
+        const plan = await reverse("interaction/requestUserInput", { ...q, toolName: "ExitPlanMode", schema: { interaction: "plan_approval" } });
+        const mcp = await reverse("interaction/requestUserInput", { ...q, requestId: q.requestId + "_mcp", schema: { interaction: "mcp_elicitation" } });
+        const perm = await reverse("interaction/requestPermission", { requestId: "plan_mcp_permission", sessionId, toolName: "mcp__fake__write", reason: "Plan mode requires approval", input: { text: "fictitious" } });
+        finish(plan.content?.answer && mcp.action === "decline" && perm.decision === "deny" ? "PLAN_SAFE_PROOF_37" : "WRONG_PLAN");
+        return;
+      }
+      if (variant === "schema-word") {
+        const answer = await reverse("interaction/requestUserInput", { ...q, questions: [{ question: "Choose a schema word", options: [{ value: "response", label: "Response" }] }] });
+        const okay = answer.content?.answers?.["Choose a schema word"] === "response";
+        event(sessionId, "turn_1", "tool.updated", { kind: "scheduled", toolCallId: "call_schema", toolName: "Read", input: { status: "response", response: "response" } });
+        event(sessionId, "turn_1", "tool.updated", { kind: "result", toolCallId: "call_schema", result: { content: "response", success: true } });
+        finish(okay ? "SCHEMA_PROOF_389" : "WRONG_SCHEMA");
+        return;
+      }
+      if (variant === "followup") {
+        finish("own turn finished");
+        activeTurnId = "turn_follow";
+        event(sessionId, "turn_follow", "turn.started", { inputId: "background_input", messageId: "background_message" });
+        const answer = await reverse("interaction/requestUserInput", q);
+        activeTurnId = null;
+        event(sessionId, "turn_follow", "turn.completed", { inputId: "background_input", response: answer.action === "cancel" ? "FOLLOWUP_REFUSED" : "WRONG_SCOPE", resultType: "success" });
+        persist();
+        return;
+      }
+      if (variant === "ended") {
+        void reverse("interaction/requestUserInput", q);
+        await sleep(80);
+        finish("QUESTION_ENDED_PROOF");
+        return;
+      }
+      if (variant === "secret") {
+        const answer = await reverse("interaction/requestUserInput", { ...q, questions: [{ ...q.questions[0], isSecret: true, question: "password: synthetic-secret-123" }] });
+        finish(answer.action === "cancel" ? "SECRET_REFUSED" : "WRONG_SECRET");
+        return;
+      }
+      if (variant === "crash") {
+        void reverse("interaction/requestUserInput", q);
+        await sleep(250);
+        process.exit(3);
+      }
+      const a = reverse("interaction/requestUserInput", q);
+      const b = reverse("interaction/requestUserInput", q);
+      const c = reverse("interaction/requestUserInput", q);
+      const changed = variant === "mutated" ? reverse("interaction/requestUserInput", { ...q, prompt: "Different content" }) : null;
+      const foreign = variant === "mutated" ? reverse("interaction/requestUserInput", { ...q, sessionId: "foreign" }) : null;
+      const replies = await Promise.all([a,b,c]);
+      if (variant === "mutated" && ((await changed).action !== "cancel" || (await foreign).action !== "cancel")) { finish("WRONG_SCOPE"); return; }
+      const okay = replies.every((answer) => answer.action === "accept" && answer.content?.answers?.["Which color?"] === "fake-choice-red-239" && answer.content?.answers?.["Which title?"] === "beta-choice-992");
+      const empty = replies.every((answer) => answer.action === "accept" && !Object.keys(answer.content?.answers ?? {}).length);
+      const cancel = replies.every((answer) => answer.action === "cancel");
+      if (variant === "quota-account" && okay) {
+        const actualCredential = await askCredential(sessionId, `hdr_${inputId}`);
+        if (!actualCredential.refused) { finish("UNEXPECTED_CREDENTIAL_SUCCESS"); return; }
+      }
+      if (["quota", "quota-account"].includes(variant) && okay) {
+        quotaRefusalInTelemetry(sessionId, `req_${inputId}`);
+        activeTurnId = null;
+        event(sessionId, "turn_1", "turn.failed", { inputId, error: QUOTA_FAILURE });
+        persist();
+        return;
+      }
+      if (okay) {
+        // Deliberate split echo: no private input can appear in bridge logs/wire.
+        event(sessionId, "turn_1", "model.streaming", { kind: "text_delta", delta: "fake-choice-" });
+        event(sessionId, "turn_1", "model.streaming", { kind: "text_delta", delta: "red-239" });
+        process.stderr.write("fake-choice-red-239\n");
+      }
+      finish(okay ? "INTERACTION_PROOF_731" : cancel ? "CANCEL_PROOF_917" : empty ? "UNATTENDED_PROOF_42" : "WRONG_ANSWER");
+      return;
+    }
     if (content === "permission-config probe") {
       // Only asks the host; this fixture never executes the command.
       const commands = [

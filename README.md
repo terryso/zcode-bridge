@@ -107,6 +107,9 @@ zcode-bridge run "给刚才的改动补一个单元测试" --cwd ~/code/my-repo 
 | `start [text] [选项]` | 在后台跑一个任务，立即返回 `runId` |
 | `wait [runId] [--timeout S]` | 等后台任务结束并打印结果。省略 runId 表示最近一次 |
 | `status [runId]` | 当前状态和最近的进度。已结束的运行附带结果 |
+| `answer <runId> <questionId> [-]` | 从 stdin 提交当前待答问题的精确选项 value |
+| `approve <runId> <approvalId>` | 显式批准当前展示的单次 Bash 请求 |
+| `deny <runId> <approvalId>` | 拒绝当前展示的请求 |
 | `log [runId] [--follow] [--tail N]` | 以纯文本看进度。`--follow` 持续跟随 |
 | `stop [runId]` | 中止任务，agent 以"已取消"收尾。任务在 `stop` 到达前已经结束的话，`stop` 直接打印任务自己的结果，不会把结果改成"已中止"。跑这次任务的进程已经不在时，`stop` 不向任何进程发信号，即使它的 pid 已被别的进程占用 |
 | `list [--limit N]` | 最近的运行记录，新的在前 |
@@ -126,6 +129,8 @@ zcode-bridge run "给刚才的改动补一个单元测试" --cwd ~/code/my-repo 
 | `--session <id>` | 续接已有的会话，不新建 |
 | `--model <sel>` | `providerId/modelId`，可以加 `$档位`，例如 `bigmodel-api/GLM-5.4$low`。不带 `$档位` 时，GLM-5.4 用 `high`，其他模型用 ZCode 的默认档位。ZCode 自己给 GLM-5.4 的默认是 `max`。不传时用你在 ZCode 里的默认模型。`account:<套餐>/<模型>` 形式的 id 也可以 |
 | `--thought-level <lvl>` | 思考深度，取模型支持的档位。没传 `--model`，或者 `--model` 没带 `$档位` 时生效。两处都写了档位时以 `$档位` 为准 |
+| `--interactive` | 新会话内等待本机调用方答复普通问题和安全展示的 Bash 审批；不自动批准 |
+| `--interaction-timeout <sec>` | 活跃请求的本地截止时间，默认 120 秒，最大 240 秒 |
 | `--permission-policy <allow\|deny>` | 需要授权的模式下如何应答。默认 `allow` |
 | `--permission-config <file>` | 任务级 JSON 精确授权名单；不匹配则拒绝 |
 | `--timeout <sec>` | 超时后中止任务。`0` 表示不限，这是默认值 |
@@ -150,6 +155,21 @@ EOF
 ```
 
 任务文本不加引号、中间夹着选项时，结果取决于选项带不带值。带值的选项把它后面那个词当成自己的值：实测 `run fix the --reply-language handling` 跑的任务是"fix the"，回复语言是"handling"，退出码 0。不带值的选项后面还有词时（`run fix the --quiet flag`），命令拒绝执行，因为分不清那些词是文本还是选项，悄悄删短又会跑出另一个任务。文本里有 `--` 开头的词时，把它作为一个带引号的参数，用 `--file`，或者把选项放在文本前面。
+
+使用原轮交互（假 app-server 已验证，真实 ZCode 尚未实测）：
+
+```bash
+zcode-bridge start --interactive --mode plan --timeout 300 "先问我要分析什么，再给方案"
+zcode-bridge status "$runId"
+printf '%s\n' '<精确 option.value>' | zcode-bridge answer "$runId" "$questionId"
+zcode-bridge wait "$runId"
+```
+
+`status.pending` 给出当前会话和轮次的本地 id、截止时间与可选值；有普通问题时为 `waiting_for_input`，有 Bash 审批时为 `waiting_for_approval`。一组问题逐题答，全部答齐才以原反向 RPC 一次提交；`staged` 只表示暂存，`submitted` 只表示 owner 已接受决定，不是服务端或模型确认。审批需要显式取得用户许可，使用 `approve`/ `deny`。不完整或未知请求、计划审批、MCP 表单、未确认的子会话和后台汇报轮均不批准/不猜答。Plan 返回方案，不开始实施。
+
+交互模式只用于新会话，与权限策略、授权配置、`yolo`、工作区授信修改互斥；仅处理显式到达 host 的请求，不是沙盒。交互运行内关闭 ZCode 提问自动继续（不写桌面设置），本机到期采取保守取消/拒绝。对 `account:` 模型固定凭据，默认 `login`，也可明示 `api-key`；隐式模型不是 account 或指定来源不可用时，发送前拒绝；直接选其他 provider 的模型须明确指定，不允许 `auto`，不因 1308 重发提示词。只通过 stdin 发送普通非秘密选项；交互 wire 仅记帧元数据，不记内容，实时文本/agent stderr 不入记录。
+
+原轮结束、过期或失联后没有待答控制连接；未完成的安全问题记录为 `deferredQuestions`（`disposition: continuation_unavailable`），`continuation.available: false`。ZCode 尚无经验证的最新持久轮锚点和带预期轮次的发送接口，所以没有 `steer` / `continue`，不另开新轮，也不自动重发。普通 `--session` 是明确发起另外一轮的原有命令，不是交互恢复。
 
 ### 退出码
 

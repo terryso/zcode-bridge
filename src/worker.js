@@ -4,7 +4,8 @@
 
 import { appendFileSync, writeSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { executeTask, resumedFromPlan } from "./bridge.js";
+import { resumedFromPlan } from "./bridge.js";
+import { executeOwned } from "./owner.js";
 import { RunStore, bridgeHome, isRunId } from "./runs.js";
 import { createReporter } from "./reporter.js";
 import { errorDocument, EXIT } from "./result.js";
@@ -43,7 +44,7 @@ export async function runWorker(runId, { env = process.env } = {}) {
   try {
     result = controller.signal.aborted
       ? { ...errorDocument(new Error("Stop requested before the task started."), { kind: "stopped", exitCode: EXIT.stopped, runId }), state: "stopped", resultType: "cancelled" }
-      : await executeTask(request, { env, onEvent: reporter.onEvent, signal: controller.signal });
+      : await executeOwned(request, store, { env, onEvent: reporter.onEvent, signal: controller.signal });
   } catch (error) {
     result = errorDocument(error, { runId });
   }
@@ -55,6 +56,7 @@ export async function runWorker(runId, { env = process.env } = {}) {
     sessionId: result.sessionId ?? store.readStatus(runId)?.sessionId ?? null,
     finishedAt: new Date().toISOString(),
     error: result.error?.message ?? null,
+    ...(result.deferredQuestions ? { deferredQuestions: result.deferredQuestions, continuation: result.continuation } : {}),
   });
   log(`finished: ${result.state}${result.error ? ` — ${result.error.message}` : ""}`);
   return result.exitCode;

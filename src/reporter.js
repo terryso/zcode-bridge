@@ -30,6 +30,7 @@ const PERSISTED_TYPES = new Set([
   "tool.end",
   "permission",
   "question",
+  "control",
   "warning",
   "mcp",
   "account",
@@ -79,7 +80,10 @@ export function describeEvent(type, data = {}) {
       return `${data.success === false ? "✗" : "✓"} ${data.agentType ? `${data.agentType} · ` : ""}${data.tool} · ${data.success === false ? "failed" : "ok"} · ${data.durationMs ?? "?"} ms`;
     case "permission":
       return `permission ${data.decision === "allow" ? "allowed" : "DENIED"}: ${data.toolName}${data.riskLevel ? ` (${data.riskLevel})` : ""} — via ${data.decidedBy}`;
+    case "control":
+      return `interactive ${data.kind} pending (${data.id})`;
     case "question":
+      if (data.interactive) return `interactive question ${data.resolution}`;
       return data.kind === "plan_approval"
         ? "plan review requested → plan returned as the final answer (unattended)"
         : `question auto-resolved (${data.resolution ?? "auto-continued"}): ${String(data.prompt ?? data.questions?.[0]?.question ?? "").slice(0, 100)}`;
@@ -203,7 +207,7 @@ export function createReporter({ appendEvents = () => {}, log = () => {}, progre
         // The dump is not complete, so it starts by saying what is missing.
         if (!wireStarted) {
           wireStarted = true;
-          appendWire?.(`${JSON.stringify({ t: Date.now(), dir: "note", note: WIRE_NOTE })}\n`);
+          appendWire?.(`${JSON.stringify({ t: Date.now(), dir: "note", note: data.message?.interactivePayload ? "Interactive wire contains only frame metadata; all payloads omitted." : WIRE_NOTE })}\n`);
         }
         appendWire?.(`${JSON.stringify({ t: Date.now(), dir: data.direction, ...data.message })}\n`);
         return;

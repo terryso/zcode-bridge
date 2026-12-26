@@ -94,3 +94,8 @@
 带 `--record-wire` 时，桥接把原始协议报文写到 `wire.ndjson`，供调试。文件一行一帧，形如 `{"t": …, "dir": "in" | "out", …报文本身}`，凭据应答里的密钥写成 `<redacted>`。第一行是 `dir` 为 `"note"` 的说明，不是帧。其余帧原样记录。
 
 文件不含 `stream.chunk` 遥测帧。agent 每个流式分片发一条 `stream.chunk` 遥测通知，它们占条数的九成以上。2026-12-10 实测一次 2 小时 14 分的剧本运行，全量记录是 284 MiB，去掉这些帧之后是 41 MiB。
+
+
+## 原轮交互的状态
+
+新会话使用 `--interactive` 时，`status.pending[]` 来自持有原连接的 owner，含 `id, kind, sessionId, turnId, expiresAt` 和经过筛选的完整选项或审批输入。持久状态只记录活跃 id，不保存回复正文。当前轮退出、过期、停止、进程失联后不能再提交。`answer` 的 `staged` 表示合并前暂存，`submitted` 表示本机已接受完整决定，不表示 agent 消费。拒绝命令保持非零退出码。未答安全问题在结果中另有 `deferredQuestions[]`，`disposition: continuation_unavailable`，以及 `continuation.available: false`；这是明确的失败关闭，不自动开始新轮。原结果 `state` 仍指实际任务执行结果。交互 wire 省略所有帧 payload（仅 id/method/方向），流式文本与 agent stderr 省略；提交的选项回显在剩余结构化记录中脱敏。问题选项仅允许普通非秘密文本，ZCode 自己的历史不受此保护。

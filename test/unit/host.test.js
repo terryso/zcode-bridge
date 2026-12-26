@@ -203,3 +203,13 @@ test("configured permission decisions are automated, exact, default deny and ret
   assert.match(warnings, /--permission-config approved 1 tool call/);
   assert.match(warnings, /--permission-config refused 6 tool calls/);
 });
+
+test("null, empty, cancelled and declined user hook results do not claim an answer", async () => {
+  const cases=[[null,"auto-continued"],[{action:"accept",content:{answers:{}}},"auto-continued"],[{action:"cancel"},"cancelled"],[{action:"decline"},"declined"]];
+  for (const [reply,resolution] of cases) {
+    const {handlers,record}=setup({onUserInput:async()=>reply});
+    const result=await handlers[HOST_REQUEST.userInput](askRequest);
+    assert.deepEqual(result,reply??{action:"accept",content:{answers:{}}});
+    assert.equal(record.questions[0].resolution,resolution);
+  }
+});

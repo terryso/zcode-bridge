@@ -85,7 +85,7 @@ export function environmentProblems(environment) {
 /** Resolves everything a session needs and spawns the agent. Caller must `client.close()`. */
 export function startAgent(
   request = {},
-  { env = process.env, home = homedir(), onEvent = () => {}, io = {} } = {},
+  { env = process.env, home = homedir(), onEvent = () => {}, io = {}, interaction } = {},
 ) {
   const environment = inspectEnvironment({ env, home });
   const problems = environmentProblems(environment);
@@ -131,11 +131,13 @@ export function startAgent(
     permissionConfig: request.permissionConfig,
     onPermission: request.onPermission,
     onUserInput: request.onUserInput,
+    interaction,
     onEvent,
     // Set once the session is open; see host.js for what plan mode changes about permissions.
     planMode: () => sessionState.planMode,
     runtimePreferences: (scope) =>
       runtimePreferences(settings, {
+        interactive: Boolean(interaction),
         memoryEnabled: request.memoryEnabled,
         nativeSearchEnhancementsEnabled: request.nativeSearchEnhancementsEnabled,
         scope,
@@ -185,6 +187,15 @@ export function validateRequest(request) {
   if (request.mode !== undefined && request.mode !== null && !MODES.includes(request.mode)) {
     throw new BridgeError(`Unknown --mode "${request.mode}". Expected one of: ${MODES.join(", ")}`, { kind: "usage" });
   }
+  if (request.interactive && (request.permissionPolicy !== undefined || request.permissionConfig !== undefined ||
+      request.onPermission !== undefined || request.onUserInput !== undefined || request.mode === "yolo" || request.trustWorkspaceMcp === true)) {
+    throw new BridgeError("--interactive cannot be combined with permission policies, hooks, yolo mode or workspace trust changes.", { kind: "usage" });
+  }
+  if (request.interactive && request.sessionId) throw new BridgeError("Interactive mode is limited to new sessions until safe continuation is verified.", { kind: "usage" });
+  if (request.interactionTimeoutMs !== undefined && (!request.interactive || !Number.isSafeInteger(request.interactionTimeoutMs) ||
+      request.interactionTimeoutMs <= 0 || request.interactionTimeoutMs > 240_000)) {
+    throw new BridgeError("--interaction-timeout requires --interactive and must be between 0 and 240 seconds.", { kind: "usage" });
+  }
   if (request.permissionPolicy !== undefined && !PERMISSION_POLICIES.includes(request.permissionPolicy)) {
     throw new BridgeError(`Unknown --permission-policy "${request.permissionPolicy}". Expected: ${PERMISSION_POLICIES.join(", ")}`, { kind: "usage" });
   }
@@ -201,6 +212,7 @@ export function validateRequest(request) {
   if (request.trustWorkspaceMcp === true && request.includeWorkspaceMcp === false) {
     throw new BridgeError("--trust-workspace-mcp and --no-workspace-mcp contradict each other.", { kind: "usage" });
   }
+  if (request.interactive && request.credential === "auto") throw new BridgeError("Interactive runs require a fixed credential source (login by default).", { kind: "usage" });
   if (request.credential !== undefined && !CREDENTIAL_CHOICES.includes(request.credential)) {
     throw new BridgeError(`Unknown --credential "${request.credential}". Expected one of: ${CREDENTIAL_CHOICES.join(", ")}`, {
       kind: "usage",
@@ -218,7 +230,7 @@ export function validateRequest(request) {
     model: request.model ? parseModelSelection(request.model) : undefined,
     // On unless a caller says otherwise; startAgent reads the stored key only for a task.
     accountModels: request.accountModels !== false,
-    credential: request.credential ?? "auto",
+    credential: request.credential ?? (request.interactive ? "login" : "auto"),
   };
 }
 
@@ -397,10 +409,11 @@ async function reviewWorkspaceMcp(client, { cwd, servers, includeWorkspace, trus
  * plan API key's when the first is out of quota or cannot be used (src/account.js).
  * `io` (tests only) stands in for the Keychain, the token endpoint and the clock.
  */
-export async function executeTask(request, { env = process.env, home, onEvent = () => {}, signal, io = {} } = {}) {
+export async function executeTask(request, { env = process.env, home, onEvent = () => {}, signal, io = {}, interaction } = {}) {
   const validated = validateRequest(request);
   const events = (type, data) => onEvent(type, data);
-  const started = startAgent(validated, { env, home, onEvent: events, io });
+  if (validated.interactive && !interaction) throw new BridgeError("Interactive runs require a CLI owner.", { kind: "usage" });
+  const started = startAgent(validated, { env, home, onEvent: events, io, interaction });
   const { client } = started;
   const warnings = [...started.mcp.notes];
 
@@ -446,6 +459,19 @@ export async function executeTask(request, { env = process.env, home, onEvent = 
     // it. Anything else runs with the session's own permission mode.
     planMode = validated.mode === "plan";
     effectiveMode = planMode ? "plan" : session.permissionMode;
+    if (interaction && !["plan", "guarded", "build", "edit"].includes(effectiveMode)) throw new BridgeError("Interactive mode cannot use yolo or an unknown permission mode.", { kind: "usage" });
+    if (interaction) {
+      const accountModel = session.model?.providerId?.startsWith("account:");
+      if (validated.accountModels && !validated.model && !accountModel) {
+        throw new BridgeError("The implicit ZCode model is not an account model; no prompt was sent. Choose an explicit model and credential.", { kind: "usage" });
+      }
+      if (validated.model && (session.model?.providerId !== validated.model.providerId || session.model?.modelId !== validated.model.modelId)) {
+        throw new BridgeError("ZCode did not select the requested model; no prompt was sent.", { kind: "usage" });
+      }
+      if (accountModel && (session.model.providerId !== started.account?.accountProvider || started.credentials?.current() !== validated.credential)) {
+        throw new BridgeError("The requested account credential source is unavailable; no prompt was sent.", { kind: "usage" });
+      }
+    }
     if (validated.permissionConfig && !["plan", "guarded", "build", "edit"].includes(session.permissionMode)) {
       throw new BridgeError("--permission-config cannot run in yolo or an unknown effective mode.", { kind: "usage" });
     }
@@ -488,6 +514,7 @@ export async function executeTask(request, { env = process.env, home, onEvent = 
         inputId: attempts.length === 0 && validated.inputId ? validated.inputId : `bridge-${randomUUID()}`,
         timeoutMs: deadline === null ? 0 : Math.max(1, remainingMs),
         signal,
+        interaction,
         onEvent: (type, data) => {
           // ZCode's telemetry says so the moment a request is refused, a subagent's included.
           if (type === "quota.exhausted") {
@@ -501,7 +528,7 @@ export async function executeTask(request, { env = process.env, home, onEvent = 
       if (failure) started.credentials?.exhausted({ ...failure, source: started.credentials.sourceOf(session.sessionId) });
       // On only when the turn failed on quota and the run has another credential to try it on;
       // whether its time is still left is what the next round of this loop looks at first.
-      if (!failure || (started.credentials?.switchCount() ?? 0) === switches) break;
+      if (interaction || !failure || (started.credentials?.switchCount() ?? 0) === switches) break;
       text = madeProgress(attempt) ? QUOTA_CONTINUE_PROMPT : validated.text;
     }
     turn = mergeAttempts(attempts);

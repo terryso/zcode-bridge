@@ -29,6 +29,7 @@ import { PLAN_MCP_DENY_REASON } from "../../src/host.js";
 import { EXIT } from "../../src/result.js";
 import { openSession, runTurn, workspaceRef } from "../../src/session.js";
 import { HOST_REQUEST } from "../../src/protocol.js";
+import { InteractionControl } from "../../src/interactive.js";
 import { createLocationCache } from "../../src/plan-login.js";
 import { markExhausted, readQuotaState } from "../../src/quota.js";
 import { OTHER_KEY, PAT, SECRETS, STORE_KEY, filesUnder, localClock, tokenEndpoint, writeStore } from "../fixtures/login-store.mjs";
@@ -1467,4 +1468,29 @@ test("runTask accepts a policy snapshot without inheriting the default allow pol
     env: { ...wrong.env, FAKE_AGENT_PERMISSION_MODE: "yolo" },
   }), /cannot run in yolo/);
   assert.equal(agentMemory(wrong.state).prompts.length, 0);
+});
+
+test("interactive quota loss with both fake credentials never switches or replays a submitted question", async (t) => {
+  const box=sandbox(t,null);
+  withBothCredentials(box);
+  box.env.FAKE_AGENT_QUOTA_ON=PAT;
+  const standins=loginStandins(box.root);
+  const events=[];
+  const control=new InteractionControl({runId:"fake-interactive-run",checkpoint:()=>{},emit:(_type,meta)=>{
+    const status=control.handle({runId:"fake-interactive-run",deadline:Date.now()+10000,command:"status"});
+    const item=status.pending.find((p)=>p.id===meta.id);
+    const text=item.question==="Which color?" ? "fake-choice-red-239" : "beta-choice-992";
+    const ack=control.handle({runId:"fake-interactive-run",sessionId:meta.sessionId,turnId:meta.turnId,deadline:Date.now()+10000,command:"answer",id:meta.id,opId:meta.id,text});
+    assert.equal(ack.ok,true);
+  }});
+  const result=await run(box,{mode:"guarded",interactive:true,text:"interactive fixture quota-account"},(type,data)=>events.push([type,data]),undefined,{io:standins.io,interaction:control});
+  assert.equal(result.state,"failed");
+  assert.equal(String(result.error.code),"1308");
+  assert.equal(result.turnCount,1);
+  assert.deepEqual(result.credentialSources,["login"]);
+  assert.deepEqual(agentMemory(box.state).prompts,["interactive fixture quota-account"]);
+  assert.deepEqual(agentMemory(box.state).headerAnswers,[{headersApplied:true,hasKey:true}]);
+  assert.ok(quotaEvents(events).every((e)=>e.to===null));
+  assert.equal(standins.api.mints(),1);
+  holdsNoSecret([result,events,agentMemory(box.state),...bridgeFiles(box)],"interactive fake quota evidence");
 });

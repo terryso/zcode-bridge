@@ -112,7 +112,8 @@ function listCalls(entries) {
  */
 export function permissionWarnings(permissions) {
   const warnings = [];
-  const refusedHere = permissions.filter((entry) => entry.decision === "deny" && !["hook", "config"].includes(entry.decidedBy));
+  const refusedHere = permissions.filter((entry) => entry.decision === "deny" && !["hook", "config"].includes(entry.decidedBy) && !entry.decidedBy?.startsWith("interactive:"));
+  const interactiveRefusals = permissions.filter((entry) => entry.decision === "deny" && entry.decidedBy?.startsWith("interactive:"));
   const refusedByHook = permissions.filter((entry) => entry.decision === "deny" && entry.decidedBy === "hook");
   const approvedHere = permissions.filter((entry) => entry.decision === "allow" && entry.decidedBy === "policy:allow");
 
@@ -128,6 +129,7 @@ export function permissionWarnings(permissions) {
         `Refused: ${listCalls(refusedHere)}.`,
     );
   }
+  if (interactiveRefusals.length) warnings.push(`Interactive run refused ${calls(interactiveRefusals.length)}; see permissions[]. The task may be incomplete.`);
   if (refusedByHook.length) {
     warnings.push(`onPermission refused ${calls(refusedByHook.length)}: ${listCalls(refusedByHook)}.`);
   }
@@ -229,7 +231,9 @@ export function createHostHandlers(options = {}) {
         input: request.input,
       });
       response ??= { action: "accept", content: { answers: {} } };
-      resolution = "answered";
+      resolution = response.action === "accept"
+        ? (response.content?.answers && Object.keys(response.content.answers).length ? "answered" : "auto-continued")
+        : response.action === "cancel" ? "cancelled" : "declined";
     } else {
       response = { action: "accept", content: { answers: {} } };
       resolution = "auto-continued";
@@ -254,8 +258,26 @@ export function createHostHandlers(options = {}) {
       return options.runtimePreferences ? options.runtimePreferences(scope) : {};
     },
     [HOST_REQUEST.replyLanguage]: () => ({ language: options.replyLanguage ?? null }),
-    [HOST_REQUEST.permission]: (params) => cache.run(params.requestId, () => decidePermission(params)),
-    [HOST_REQUEST.userInput]: (params) => cache.run(params.requestId, () => decideUserInput(params)),
+    [HOST_REQUEST.permission]: (params) => options.interaction
+      ? options.interaction.request("approval", params, (response, resolution) => {
+        const entry = {
+          requestId: params.requestId, sessionId: params.sessionId, toolName: params.toolName,
+          riskLevel: params.riskLevel, decision: response.decision, decidedBy: `interactive:${resolution}`,
+        };
+        record.permissions.push(entry);
+        options.onEvent?.("permission", entry);
+      }, { allowApproval: !options.planMode?.() && !PLAN_GATE_REASON.test(String(params.reason ?? "")) })
+      : cache.run(params.requestId, () => decidePermission(params)),
+    [HOST_REQUEST.userInput]: (params) => options.interaction
+      ? options.interaction.request(
+        classifyUserInput(params) === "ask" ? "question" : classifyUserInput(params) === "plan_approval" ? "plan" : "elicitation",
+        params, (_response, resolution) => {
+          const entry = { requestId: params.requestId, sessionId: params.sessionId, kind: classifyUserInput(params),
+            toolName: params.toolName, resolution, interactive: true };
+          record.questions.push(entry);
+          options.onEvent?.("question", entry);
+        })
+      : cache.run(params.requestId, () => decideUserInput(params)),
     // Only present when the bridge has a credential to give (src/account.js).
     ...(options.runtimeHeaders ? { [HOST_REQUEST.providerRuntimeHeaders]: options.runtimeHeaders } : {}),
   };

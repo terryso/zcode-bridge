@@ -17,7 +17,6 @@ import { loadPermissionConfig } from "./permission-config.js";
 import {
   changeMcpTrust,
   environmentProblems,
-  executeTask,
   fetchMcpStatus,
   fetchSessions,
   probeAgent,
@@ -32,6 +31,9 @@ import { CREDENTIAL_CHOICES, CODING_PLAN_PAIRS, loadAccountModels } from "./acco
 import { credentialsFile, keychainItemExists } from "./plan-login.js";
 import { RunStore, bridgeHome, isProcessAlive, isRunId, processArgs, preview } from "./runs.js";
 import { EXIT, FINAL_STATES, errorDocument, exitCodeForState } from "./result.js";
+import { executeOwned } from "./owner.js";
+import { sendControl, cleanLostControl } from "./control-socket.js";
+import { validText, MAX_INPUT_BYTES } from "./interactive.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const VERSION = JSON.parse(readFileSync(join(HERE, "..", "package.json"), "utf8")).version;
@@ -62,6 +64,9 @@ Usage:
   zcode-bridge start [text] [options]      Start a task in the background; prints {"runId": ...}
   zcode-bridge wait [runId] [--timeout S]  Wait for a background task and print its result
   zcode-bridge status [runId]              Progress so far (runId defaults to the latest run)
+  zcode-bridge answer <runId> <questionId> [-]  Submit one exact option value on stdin to the active question
+  zcode-bridge approve <runId> <approvalId>     Approve the exact displayed request once
+  zcode-bridge deny <runId> <approvalId>        Deny the exact displayed request
   zcode-bridge log [runId] [--follow]      Progress as plain text
   zcode-bridge stop [runId]                Stop a running task
   zcode-bridge list [--limit N]            Recent runs, newest first
@@ -85,6 +90,8 @@ Options for run / start:
   --model <sel>            providerId/modelId[$level]  (no $level: GLM-5.4 at high, others at ZCode's default)
                            (default: your ZCode default model — GLM-5.4, so high)
   --thought-level <level>  low | high | max — used when --model carries no $level
+  --interactive            Wait for a local caller on ordinary questions and approvals
+  --interaction-timeout <sec>  Local per-request deadline (default: 120, max: 240)
   --permission-policy P    allow | deny — answer to permission prompts    (default: allow)
   --permission-config <file>  Exact JSON rules for permission prompts; unmatched requests denied
   --timeout <sec>          Give up after <sec>; 0 = no limit             (default: 0)
@@ -93,8 +100,7 @@ Options for run / start:
   --no-workspace-mcp       Do not pass MCP servers from <cwd>/.zcode/config.json
   --no-account-models      Do not make account:<plan>/<model> ids available (default: on)
   --credential <which>     auto | login | api-key — which quota account-plan requests spend
-                           (default: auto — the personal account, then the API key when the first
-                           is out of quota or cannot be used)
+                           (unattended default: auto; interactive default: login, no fallback)
   --trust-workspace-mcp    Trust the MCP servers the workspace declares  (default: never)
   --reply-language <text>  Desktop "reply language" setting for this run (default: desktop setting)
   --record-wire            Also dump protocol frames to wire.ndjson (debug; stream.chunk telemetry left out)
@@ -252,6 +258,8 @@ function buildRequest(parsed, text) {
     // Read before recording/spawning: start persists the validated policy, never an external path.
     permissionConfig: parsed.permissionConfig !== undefined ? loadPermissionConfig(resolve(parsed.permissionConfig)) : undefined,
     timeoutMs: parsed.timeoutMs,
+    ...(parsed.interactive ? { interactive: true } : {}),
+    interactionTimeoutMs: parsed.interactionTimeoutMs,
     // Absolute, because `start` reads it in the worker, whose directory is the task's.
     mcpConfig: parsed.mcpConfig ? resolve(parsed.mcpConfig) : undefined,
     includeUserMcp: parsed.includeUserMcp,
@@ -272,6 +280,7 @@ function finalizeRun(store, runId, result) {
     sessionId: result.sessionId ?? store.readStatus(runId)?.sessionId ?? null,
     finishedAt: new Date().toISOString(),
     error: result.error?.message ?? null,
+    ...(result.deferredQuestions ? { deferredQuestions: result.deferredQuestions, continuation: result.continuation, controlActive: false, pending: [] } : {}),
   });
 }
 
@@ -316,7 +325,7 @@ async function commandRun(argv, ctx) {
   try {
     result = controller.signal.aborted
       ? { ...errorDocument(new Error("Stop requested before the task started."), { kind: "stopped", exitCode: EXIT.stopped, runId: run.runId }), state: "stopped", resultType: "cancelled" }
-      : await executeTask(request, { env: ctx.env, onEvent: reporter.onEvent, signal: controller.signal });
+      : await executeOwned(request, store, { env: ctx.env, onEvent: reporter.onEvent, signal: controller.signal });
   } catch (error) {
     result = errorDocument(error, { runId: run.runId });
   } finally {
@@ -378,6 +387,18 @@ async function commandStart(argv, ctx) {
   return 0;
 }
 
+// Only called after an exited owner cannot receive another response. The
+// checkpoint contains public ids, never question bodies, so recovery cannot
+// reconstruct or resend an answer whose delivery was unknown.
+function lostInteraction(store, runId, status) {
+  if (!store.readRequest(runId)?.interactive) return {};
+  const deferredQuestions = (Array.isArray(status.pending) ? status.pending : [])
+    .filter((p) => p.kind === "question" && /^[a-f0-9-]{36}$/.test(p.id))
+    .slice(0, 16)
+    .map(({ id }) => ({ id, kind: "question", disposition: "continuation_unavailable", resolution: "owner-lost" }));
+  return { deferredQuestions, continuation: { available: false, reason: "The original control is unavailable; answer delivery cannot be verified." } };
+}
+
 async function commandWait(argv, ctx) {
   const { options, positionals } = parseArgs(argv, { valueOptions: { "--timeout": "timeout" }, command: "wait" });
   const timeoutMs = parseSeconds(options.timeout, "--timeout");
@@ -406,7 +427,8 @@ async function commandWait(argv, ctx) {
         ctx.emit(document);
       } else {
         const message = `Run ${runId} has no process running it: ${ownerGone(status)}. See ${store.path(runId, "worker.log")}`;
-        document = errorDocument(new Error(message), { kind: "worker-lost", runId });
+        document = { ...errorDocument(new Error(message), { kind: "worker-lost", runId }), ...lostInteraction(store, runId, status) };
+        if (store.readRequest(runId)?.interactive) cleanLostControl(runId);
         finalizeRun(store, runId, document);
         ctx.emit(document);
       }
@@ -437,13 +459,59 @@ async function commandStatus(argv, ctx) {
       return line ? [{ t: event.t, line }] : [];
     })
     .slice(-15);
+  const alive = ownerAlive(status);
+  const result = store.readResult(runId);
+  let controls = {};
+  if (store.readRequest(runId)?.interactive) {
+    const live = alive && !result ? await sendControl({ runId, command: "status" }).catch(() => null) : null;
+    controls = live?.ok ? {
+      state: live.state, pending: live.pending, controlActive: live.controlActive,
+      ...(live.sessionId ? { sessionId: live.sessionId, turnId: live.turnId } : {}),
+    } : { pending: [], controlActive: false,
+      ...(result ? { state: result.state } : !alive && status.pid ? { state: "failed", error: "worker-lost", ...lostInteraction(store, runId, status) } : {}),
+    };
+    if (!alive && status.pid) cleanLostControl(runId);
+  }
   ctx.emit({
-    ...status,
-    alive: ownerAlive(status),
-    progress,
-    result: publicResult(store.readResult(runId)),
+    ...status, ...controls, alive, progress,
+    result: publicResult(result),
   });
   return 0;
+}
+
+// One explicit local control operation. Never put input text into argv or disk.
+function commandControl(command) {
+  return async (argv, ctx) => {
+    const args = argv.filter((arg) => arg !== "--compact" && arg !== "--debug");
+    if (command === "answer" && args.at(-1) === "-") args.pop();
+    const [runId, id] = args;
+    if (args.length !== 2 || !isRunId(runId) || !/^[a-f0-9-]{36}$/.test(id)) {
+      throw new BridgeError(`${command} requires an explicit run id and pending id; an answer uses stdin.`, { kind: "usage" });
+    }
+    const store = storeFor(ctx.env);
+    if (!store.exists(runId)) return notFound(ctx, runId);
+    const status = statusOf(store, runId);
+    if (!store.readRequest(runId)?.interactive || store.readResult(runId) || !ownerAlive(status)) {
+      throw new BridgeError("The original control is not active; no new turn will be started.", { kind: "control-unavailable", runId });
+    }
+    let text;
+    if (command === "answer") {
+      text = "";
+      ctx.stdin.setEncoding("utf8");
+      for await (const chunk of ctx.stdin) {
+        text += chunk;
+        if (Buffer.byteLength(text) > MAX_INPUT_BYTES + 2) throw new BridgeError("Answer is too long.", { kind: "usage" });
+      }
+      text = text.replace(/\r?\n$/, "");
+      if (!validText(text)) throw new BridgeError("An exact non-secret option value is required.", { kind: "usage" });
+    }
+    const route = await sendControl({ runId, command: "status" });
+    if (!route.ok || !route.controlActive) throw new BridgeError("No active turn; check status.", { kind: "control-unavailable", runId });
+    const ack = await sendControl({ runId, command, id, sessionId: route.sessionId, turnId: route.turnId, ...(text !== undefined ? { text } : {}) });
+    if (!ack.ok) throw new BridgeError("Control request refused; check status. Never automatically retry.", { kind: ack.reason, runId });
+    ctx.emit({ ok: true, command, runId, id, sessionId: route.sessionId, turnId: route.turnId, status: ack.status });
+    return 0;
+  };
 }
 
 async function commandLog(argv, ctx) {
@@ -515,10 +583,10 @@ async function commandStop(argv, ctx) {
     // Also false for a pid another process has by now: that one is never signalled.
     const result = store.readResult(runId);
     if (result) return deliver(ctx, result);
-    const document = errorDocument(
+    const document = { ...errorDocument(
       new Error(`Run ${runId} is not running (state: ${status.state}) and has no result.`),
       { runId },
-    );
+    ), ...lostInteraction(store, runId, status) };
     finalizeRun(store, runId, document);
     ctx.emit(document);
     return document.exitCode;
@@ -572,7 +640,9 @@ async function commandStop(argv, ctx) {
   const message = killed
     ? `Run ${runId} did not stop within ${Math.round(STOP_GRACE_MS / 1000)} s and was killed.`
     : `Run ${runId} was asked to stop, and its worker exited without writing a result.`;
-  const document = { ...errorDocument(new Error(message), { kind: "stopped", exitCode: EXIT.stopped, runId }), state: "stopped", resultType: "cancelled" };
+  const document = { ...errorDocument(new Error(message), { kind: "stopped", exitCode: EXIT.stopped, runId }), state: "stopped", resultType: "cancelled",
+    ...lostInteraction(store, runId, statusOf(store, runId)) };
+  if (store.readRequest(runId)?.interactive) cleanLostControl(runId);
   finalizeRun(store, runId, document);
   ctx.emit(document);
   return document.exitCode;
@@ -747,6 +817,9 @@ const COMMANDS = {
   start: commandStart,
   wait: commandWait,
   status: commandStatus,
+  answer: commandControl("answer"),
+  approve: commandControl("approve"),
+  deny: commandControl("deny"),
   log: commandLog,
   stop: commandStop,
   list: commandList,

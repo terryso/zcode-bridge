@@ -156,7 +156,7 @@ EOF
 
 When the task text is not quoted and has an option in the middle, what happens depends on the option. An option with a value takes the word after it as that value: measured, `run fix the --reply-language handling` ran the task "fix the" with the reply language set to "handling", exit code 0. When words follow an option that takes no value (`run fix the --quiet flag`), the command refuses to run: it cannot tell whether those words are text or options, and shortening the text without a word would run a different task. When the text has a word that starts with `--`, pass the text as one quoted argument, use `--file`, or put the options before the text.
 
-Interact with the original turn (verified with the version-matched fake app-server; the real ZCode smoke cancelled on the former unknown question tag, which was corrected against the installed source; a real non-empty answer remains unverified):
+Interact with the original turn (verified with the version-matched fake app-server and one real ordinary single-choice interaction on ZCode 4.2.1 / CLI 0.18.4; other approval and race paths remain offline-only):
 
 ```bash
 zcode-bridge start --interactive --mode plan --timeout 300 "Ask what to analyze before making a plan"

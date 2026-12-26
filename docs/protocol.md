@@ -567,7 +567,7 @@ server 在会话启动后才开始连接，模型的初始工具列表里没有�
 
 ## 交互控制补充（假协议验证）
 
-新会话 opt-in `--interactive` 只使用已经有的反向请求：按 `session/event turn.started` 用原 inputId 确认主会话原活跃轮次（未验证的后台汇报轮不开放控制），将普通单选问题的精确 option.value 汇总成 `{action:"accept",content:{answers:{<原问题文字>:<选项value>}}}`，交回原 RPC。每个 transport id 共享该业务 requestId 的决定，不同轮/不同内容不能复用；同轮冲突撤回原待答后保守取消。每个 owner 只接受一次公共 id 的回答，全部答齐才提交。原反向 RPC 写入没有权威消费回执，报告为 `submitted`，无需、也不应重发消息。真实非空答案还未实测。
+新会话 opt-in `--interactive` 只使用已经有的反向请求：按 `session/event turn.started` 用原 inputId 确认主会话原活跃轮次（未验证的后台汇报轮不开放控制），将普通单选问题的精确 option.value 汇总成 `{action:"accept",content:{answers:{<原问题文字>:<选项value>}}}`，交回原 RPC。每个 transport id 共享该业务 requestId 的决定，不同轮/不同内容不能复用；同轮冲突撤回原待答后保守取消。每个 owner 只接受一次公共 id 的回答，全部答齐才提交。原反向 RPC 写入没有权威消费回执，报告为 `submitted`，无需、也不应重发消息。真实普通单选非空答案的验证见下文，其他交互路径仍仅离线验证。
 
 范围限制见 §4 和 `docs/unattended.md`。只开放已识别的 Bash 单次审批；未知/不安全输入、子会话、计划审批、MCP 表单保守处理。第二阶段没有实现同会话续轮：已知的 `session/read` 只报告当前轮和后台任务，idle 没有可验证的 durable latest-turn id；`session/send` 无 expected-turn 条件，`session/resume` 不恢复 plan，`session/setMode` 会修改项目默认权限。不能从消息数量或本地 result 猜测线程没前进。因此 `continuation.available: false`，不提供 steer/continue，不调用模型或改变会话配置来探测。
 
@@ -576,7 +576,7 @@ server 在会话启动后才开始连接，模型的初始工具列表里没有�
 
 ### 4.2.1 / CLI 0.18.4 普通提问的实际封包
 
-2026-12-26 的一次真实只读专项测试（独立目录、固定 login、原始提示仅要求虚构 Cedar/Birch 单选）调用了 AskUserQuestion，但旧桥接拒绝为 `unsupported`。模型返回 `QUESTION_UNANSWERED`，非空用户答案尚未在真实模型上验证。记录的原始 tool input 中选项只有 `label` 和 `description`，问题带 `header`、`multiSelect: false`；**这不是原反向 RPC 的数据形状**。交互 wire 默认不记录 payload，因此不能从 tool input 直接推断原 RPC 缺少 value。
+2026-12-26 的一次真实只读专项测试（独立目录、固定 login、原始提示仅要求虚构 Cedar/Birch 单选）调用了 AskUserQuestion，但旧桥接拒绝为 `unsupported`。模型返回 `QUESTION_UNANSWERED`，该次并未验证真实非空用户答案。记录的原始 tool input 中选项只有 `label` 和 `description`，问题带 `header`、`multiSelect: false`；**这不是原反向 RPC 的数据形状**。交互 wire 默认不记录 payload，因此不能从 tool input 直接推断原 RPC 缺少 value。
 
 随后只读取该次实测所用版本的安装包 CLI 代码 `Contents/Resources/glm/zcode.cjs`，SHA-256 `9241ffb15cec3daeea518936fe6ce9d64fb9963b51b9c6c9f006a3773eeb0f31`，按函数调试名核对了：
 
@@ -584,4 +584,9 @@ server 在会话启动后才开始连接，模型的初始工具列表里没有�
 - `mapAskUserQuestion` 按原数组顺序映射问题和选项：question/header/multiSelect 原样，选项 label/description 原样，value 显式等于 label，可选 preview 原样。原始 input 没有 value，但反向 RPC 有；不能自行补造缺失的 wire value。
 - `normalizeAskUserQuestionResponseContent` / `normalizeAskUserQuestionAnswers` 从原 input 的问题文本取 key，在 accept 的 `content.answers` 中取值，并把非空字符串 trim 后放进 `modifiedInput.answers`。随后 `formatAskUserQuestionModelContent` 把这些问答交给模型。因此单选以 **原问题文本为 key、原样 wire value（即 label）为值** 应答，不用索引或自由文本猜测。Plan 和 MCP 各有不同 `schema.interaction`，不走此分支；`origin.kind:subagent` 也不开放。
 
-桥接现按这个 tag 单独验证：必须同主会话当前原轮（tagged 需有 turnId/toolCallId）；映射选项与原 input 的 label/description/header/question 一一精确对应，multiSelect 必须 false（原 input 可省略，由版本 schema 默认 false），value=label，无空字段、重复或归一化歧义、未知附加字段、preview、自动 Other、预填答案、秘密或子会话来源。仍兼容先前已离线验证的无 tag 最小形状。版本匹配 fake replay 使用原反向 RPC 原 id；等待后提交 Birch 取得独立证明标记，同一会话、同一轮，不另发 prompt。真实非空回复仍未验证，不能将离线通过等同于实际模型已收到答案。若真实版本变化，继续按 schema 不匹配保守取消。
+桥接现按这个 tag 单独验证：必须同主会话当前原轮（tagged 需有 turnId/toolCallId）；映射选项与原 input 的 label/description/header/question 一一精确对应，multiSelect 必须 false（原 input 可省略，由版本 schema 默认 false），value=label，无空字段、重复或归一化歧义、未知附加字段、preview、自动 Other、预填答案、秘密或子会话来源。仍兼容先前已离线验证的无 tag 最小形状。版本匹配 fake replay 使用原反向 RPC 原 id；等待后提交 Birch 取得独立证明标记，同一会话、同一轮，不另发 prompt。此离线结果本身不能证明实际模型已收到答案。若真实版本变化，继续按 schema 不匹配保守取消。
+
+
+**第二次单独授权的真实专项实测（2026-12-26，同一安装包 4.2.1 / CLI 0.18.4）。** 隔离空临时工作目录、registry，固定 `login`、`account:bigmodel-individual-coding-plan/GLM-5.4$low`、`--mode plan`，禁用用户与工作区 MCP。原轮的虚构问题先出现在 `status` 的 `waiting_for_input` 中，两个选项 Cedar/Birch 的 label/value 相同并带 description。显式 stdin 提交 Birch，CLI `submitted`、退出 0；本次 native request 和 reverse response 都使用同一个 RPC id `server-25`。模型在原会话、原 turn 返回唯一验证标记 `ZB_NATIVE_SECOND_B_77AC`（不同选择对应另一标记），完成退出 0，`questions[].resolution: submitted`，`turnCount: 1`，仅一次 `session/send`。终态 `state: completed, alive: false, controlActive: false, pending: []`。这次由模型的独立结果证明答案实际生效，而不是把 `submitted` 当成远端回执。
+
+本次只报告 `credentialSources: ["login"]`，两次模型请求，54,172 tokens（17,024 cached input），无额外请求启动、凭据切换、重发或 `session/setMode`。唯一模型工具是已完成的 AskUserQuestion，工具结果已脱敏；`fileChanges: []`，临时目录仅产生 `.video_agent/plugin_root` 运行时元数据。wire 仅记录帧元数据，共 167 个脱敏帧，未写入回答正文。没有再次调用模型。真实证据只覆盖该一次普通单选原轮；Bash 审批、计划/MCP 路径、竞态、断线和配额回退仍以版本匹配 fake / TLC 为验证依据。未验证到可安全续轮的协议，故 P2 仍 fail-closed。

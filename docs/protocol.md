@@ -563,3 +563,12 @@ server 在会话启动后才开始连接，模型的初始工具列表里没有�
 | agent 进程为一个项目建立列表时读共享会话库 | `apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts`（`ensureIndexPublisherExclusive`）、`zcode-protocol/v4-bridge.ts`（`loadStoredSessionSummaries`） |
 | "重载会话"让一个项目的 agent 进程重启 | `packages/ui/src/app-shell/useWorkspaceSessionReload.ts` |
 | 官方文档 | `docs/zcode-protocol.md`、`docs/i18n/agent-reply-language.md`、`docs/ask-user-question-auto-resolution.md` |
+
+
+## 交互控制补充（假协议验证）
+
+新会话 opt-in `--interactive` 只使用已经有的反向请求：按 `session/event turn.started` 用原 inputId 确认主会话原活跃轮次（未验证的后台汇报轮不开放控制），将普通单选问题的精确 option.value 汇总成 `{action:"accept",content:{answers:{<原问题文字>:<选项value>}}}`，交回原 RPC。每个 transport id 共享该业务 requestId 的决定，不同轮/不同内容不能复用；同轮冲突撤回原待答后保守取消。每个 owner 只接受一次公共 id 的回答，全部答齐才提交。原反向 RPC 写入没有权威消费回执，报告为 `submitted`，无需、也不应重发消息。真实非空答案还未实测。
+
+范围限制见 §4 和 `docs/unattended.md`。只开放已识别的 Bash 单次审批；未知/不安全输入、子会话、计划审批、MCP 表单保守处理。第二阶段没有实现同会话续轮：已知的 `session/read` 只报告当前轮和后台任务，idle 没有可验证的 durable latest-turn id；`session/send` 无 expected-turn 条件，`session/resume` 不恢复 plan，`session/setMode` 会修改项目默认权限。不能从消息数量或本地 result 猜测线程没前进。因此 `continuation.available: false`，不提供 steer/continue，不调用模型或改变会话配置来探测。
+
+离线验证：`npm test` 用现有 fake agent 测实际 CLI 前后台、重发、两题分次回答、冲突、过期、退出、硬杀、审批隔离、私有元数据、1308 无重发及无人值守回归。补充的 `npm run verify:interaction` 使用 TLC 1.7.4 （可设置 `TLA2TOOLS` 指向已校验 jar），检查有限交互状态机，并用故意破坏模型的变异验证不变量可被检测。原 `verify:lifecycle` 的 worker / turn 不变量仍适用：waiting 是活跃查询投影，持久 worker 仍 running；固定凭据的交互 quota failure 对应旧模型普通 terminal failed，而不是有下一凭据的 quota_failed。补充模型独立覆盖这两点，不削弱旧不变量。

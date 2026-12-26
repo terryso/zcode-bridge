@@ -603,6 +603,25 @@ const methods = {
         finish(plan.content?.answer && mcp.action === "decline" && perm.decision === "deny" ? "PLAN_SAFE_PROOF_37" : "WRONG_PLAN");
         return;
       }
+      if (variant === "v0184-native") {
+        // Installed 0.18.4 broker mapAskUserQuestion adds value: label and
+        // includes a toolName discriminant, raw input and exact origin turn.
+        const raw = { questions: [{
+          question: "Which fictitious title should we choose?", header: "Title", multiSelect: false,
+          options: [{ label: "Cedar", description: "Choose Cedar." }, { label: "Birch", description: "Choose Birch." }],
+        }] };
+        const actual = { requestId: `native_${inputId}`, sessionId, turnId: "turn_1",
+          toolCallId: `call_${inputId}`, toolName: "AskUserQuestion", prompt: "Pick a fictitious title",
+          schema: { toolName: "AskUserQuestion" }, input: raw,
+          questions: raw.questions.map((q) => ({ ...q, options: q.options.map((o) => ({ ...o, value: o.label })) })),
+        };
+        const replies = await Promise.all([reverse("interaction/requestUserInput", actual), reverse("interaction/requestUserInput", actual)]);
+        // The server resolves by original question text, normalizes the
+        // selected string, then inserts it into the model's tool input.
+        const values = replies.map((answer) => answer.action === "accept" ? answer.content?.answers?.[raw.questions[0].question]?.trim() : null);
+        finish(values.every((v) => v === "Birch") ? "NATIVE_V0184_PROOF_907D" : "NATIVE_V0184_UNANSWERED");
+        return;
+      }
       if (variant === "schema-word") {
         const answer = await reverse("interaction/requestUserInput", { ...q, questions: [{ question: "Choose a schema word", options: [{ value: "response", label: "Response" }] }] });
         const okay = answer.content?.answers?.["Choose a schema word"] === "response";

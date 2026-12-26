@@ -22,15 +22,66 @@ const safeView = (view) => {
 };
 const refuse = (reason) => ({ ok: false, reason });
 
-// Only the plain single-choice shape has a non-empty answer fixture in this
-// protocol. A batch is a set of independent questions keyed by exact text.
+// The older minimal envelope has no schema. Installed ZCode CLI 0.18.4
+// emits a discriminant { toolName: "AskUserQuestion" } and BOTH the original
+// input and normalized questions. mapAskUserQuestion maps value = label;
+// normalizeAskUserQuestionResponseContent uses the original question as key.
+// Do not infer a wire value from the original tool input or guess a schema.
+const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const onlyKeys = (obj, keys) => isObject(obj) && Object.keys(obj).every((key) => keys.includes(key));
+const plainChoice = (text) => validText(text) && text === text.trim();
+const normalized = (text) => text.normalize("NFKC").toLowerCase();
+const safeQuestionKey = (text) => validText(text) && !["__proto__", "constructor", "prototype"].includes(normalized(text.trim()));
+
+function taggedQuestions(request) {
+  if (!onlyKeys(request.schema, ["toolName"]) || request.schema.toolName !== "AskUserQuestion" ||
+      !validId(request.turnId) || !validId(request.toolCallId) || request.origin !== undefined ||
+      !onlyKeys(request.input, ["questions"]) || !Array.isArray(request.input.questions) ||
+      !Array.isArray(request.questions) || request.questions.length < 1 || request.questions.length > 4 ||
+      request.questions.length !== request.input.questions.length) return null;
+  const keys = new Set();
+  const views = [];
+  for (const [index, q] of request.questions.entries()) {
+    const raw = request.input.questions[index];
+    if (!onlyKeys(q, ["question", "header", "multiSelect", "options"]) ||
+        !onlyKeys(raw, ["question", "header", "multiSelect", "options"]) ||
+        !plainChoice(q.question) || !safeQuestionKey(q.question) || !plainChoice(q.header) || keys.has(normalized(q.question)) ||
+        q.question !== raw.question || q.header !== raw.header ||
+        q.multiSelect !== false || (raw.multiSelect !== false && raw.multiSelect !== undefined) ||
+        !Array.isArray(q.options) || !Array.isArray(raw.options) || q.options.length < 2 ||
+        q.options.length > 4 || q.options.length !== raw.options.length) return null;
+    keys.add(normalized(q.question));
+    const values = new Set();
+    const options = [];
+    for (const [optionIndex, option] of q.options.entries()) {
+      const original = raw.options[optionIndex];
+      // Preview / extra metadata is intentionally unsupported (we cannot show
+      // its full context). No "Other", labels with ambiguous normalization, or
+      // whitespace that the server would trim differently.
+      if (!onlyKeys(option, ["value", "label", "description"]) ||
+          !onlyKeys(original, ["label", "description"]) ||
+          !plainChoice(option.label) || !validText(option.description) ||
+          option.value !== option.label || option.label !== original.label ||
+          option.description !== original.description ||
+          normalized(option.label) === "other" || values.has(normalized(option.label))) return null;
+      values.add(normalized(option.label));
+      options.push({ value: option.value, label: option.label, description: option.description });
+    }
+    views.push({ question: q.question, header: q.header, options });
+  }
+  return safeView(views) ? views : null;
+}
+
 function questionsOf(request) {
-  if (request.toolName !== "AskUserQuestion" || request.isSecret || request.secret || request.schema !== undefined ||
-      !Array.isArray(request.questions) || !request.questions.length || request.questions.length > MAX_ITEMS) return null;
+  if (request.toolName !== "AskUserQuestion" || request.isSecret || request.secret || request.sensitive ||
+      request.origin !== undefined) return null;
+  if (request.schema !== undefined) return taggedQuestions(request);
+  // Backward-compatible minimal envelope, already exercised by older fixtures.
+  if (!Array.isArray(request.questions) || !request.questions.length || request.questions.length > MAX_ITEMS) return null;
   const keys = new Set();
   const items = [];
   for (const q of request.questions) {
-    if (!validText(q?.question) || keys.has(q.question) || q.isSecret || q.secret || q.multiSelect || q.isMultiSelect || q.multiple ||
+    if (!safeQuestionKey(q?.question) || keys.has(q.question) || q.isSecret || q.secret || q.multiSelect || q.isMultiSelect || q.multiple ||
         !Array.isArray(q.options) || !q.options.length || q.options.length > MAX_ITEMS) return null;
     keys.add(q.question);
     const values = new Set();

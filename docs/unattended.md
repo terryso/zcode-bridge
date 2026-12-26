@@ -34,7 +34,7 @@ agent 调用 AskUserQuestion 时，桥接立即回答"用户未回答，请用�
 
 ## 显式等待本机调用方
 
-`--interactive` 只允许新会话。普通 AskUserQuestion 的已知单选结构用原反向 RPC 等待本机调用方；按 `status.pending` 的精确 option.value 逐项回答。截止时间默认 120 秒、最多 240 秒；运行偏好将 `askUserQuestionAutoResolutionEnabled` 置 false，不修改桌面配置。重发用不同传输 id，但同一业务 requestId 保持一个决定。冲突内容、旧轮、未确认子会话、后台汇报轮、秘密/未知题型退出到保守响应。只接受明确审批过且展示完整、安全输入的 Bash 请求；计划审批及 MCP 非只读工具仍拒绝。禁止 `--permission-config`、策略、yolo 和授信修改组合；不代表系统沙盒。
+`--interactive` 只允许新会话。普通 AskUserQuestion 的已知单选结构用原反向 RPC 等待本机调用方；按 `status.pending` 的精确 option.value 逐项回答。安装版 4.2.1 / CLI 0.18.4 的普通提问带 schema.toolName tag，wire value 等于原始 label，并附 description；已按源码校对且与原 input 一一比较。未知 tag、缺 value 或不匹配的 label/description/header、歧义选项、多选、预填答案、preview 都拒绝。截止时间默认 120 秒、最多 240 秒；运行偏好将 `askUserQuestionAutoResolutionEnabled` 置 false，不修改桌面配置。重发用不同传输 id，但同一业务 requestId 保持一个决定。冲突内容、旧轮、未确认子会话、后台汇报轮、秘密/未知题型退出到保守响应。只接受明确审批过且展示完整、安全输入的 Bash 请求；计划审批及 MCP 非只读工具仍拒绝。禁止 `--permission-config`、策略、yolo 和授信修改组合；不代表系统沙盒。
 
 `answer` 的 `submitted` 指本机 owner 接受决定，不代表 agent 已收到；过期和结束后不再允许回答。交互输入只在内存传递，wire 仅含元数据，模型逐 token 输出与 agent stderr 不落记录。原任务未答且已结束时只保留非秘密元数据、`continuation.available: false`；没有已验证的最新持久 turn 锚点与 expected-turn 发送，不能自动续轮。交互运行固定 account 凭据（默认 login），不因超限重发；原无人值守自动切换不变。以上行为只用版本匹配假 app-server 验证，未进行真实非空回答实测。
 

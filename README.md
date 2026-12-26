@@ -107,7 +107,7 @@ zcode-bridge run "给刚才的改动补一个单元测试" --cwd ~/code/my-repo 
 | `start [text] [选项]` | 在后台跑一个任务，立即返回 `runId` |
 | `wait [runId] [--timeout S]` | 等后台任务结束并打印结果。省略 runId 表示最近一次 |
 | `status [runId]` | 当前状态和最近的进度。已结束的运行附带结果 |
-| `answer <runId> <questionId> [-]` | 从 stdin 提交当前待答问题的精确选项 value |
+| `answer <runId> <questionId> [-]` | 从 stdin 提交当前待答问题的精确选项 value（当前 0.18.4 原生单选等于 label） |
 | `approve <runId> <approvalId>` | 显式批准当前展示的单次 Bash 请求 |
 | `deny <runId> <approvalId>` | 拒绝当前展示的请求 |
 | `log [runId] [--follow] [--tail N]` | 以纯文本看进度。`--follow` 持续跟随 |
@@ -156,7 +156,7 @@ EOF
 
 任务文本不加引号、中间夹着选项时，结果取决于选项带不带值。带值的选项把它后面那个词当成自己的值：实测 `run fix the --reply-language handling` 跑的任务是"fix the"，回复语言是"handling"，退出码 0。不带值的选项后面还有词时（`run fix the --quiet flag`），命令拒绝执行，因为分不清那些词是文本还是选项，悄悄删短又会跑出另一个任务。文本里有 `--` 开头的词时，把它作为一个带引号的参数，用 `--file`，或者把选项放在文本前面。
 
-使用原轮交互（假 app-server 已验证，真实 ZCode 尚未实测）：
+使用原轮交互（版本匹配假 app-server 已验证；真实 ZCode 曾因普通提问 tag 不兼容而取消，现已按安装版源码修正，真实非空答复尚未复测）：
 
 ```bash
 zcode-bridge start --interactive --mode plan --timeout 300 "先问我要分析什么，再给方案"

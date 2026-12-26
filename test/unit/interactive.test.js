@@ -321,3 +321,79 @@ test("stopping a pending RPC cannot give approval or continue the task", async (
   await cli(["answer",runId,active.pending[0].id],"fake-choice-red-239","refuse");
   assert.deepEqual((await status(runId)).pending,[]);
 });
+
+test("0.18.4 tagged native reverse request maps exact label/value and question key", async (t) => {
+  const {cli,start,status,memory}=sandbox(t);
+  const {runId}=await start("v0184-native");
+  const current=await status(runId,(s)=>s.pending?.length===1);
+  const [q]=current.pending;
+  assert.equal(q.question,"Which fictitious title should we choose?");
+  assert.equal(q.header,"Title");
+  assert.deepEqual(q.options,[
+    {value:"Cedar",label:"Cedar",description:"Choose Cedar."},
+    {value:"Birch",label:"Birch",description:"Choose Birch."},
+  ]);
+  assert.equal(q.sessionId,current.sessionId);
+  assert.equal(q.turnId,current.turnId);
+  await cli(["answer",runId,q.id],"birch","refuse");
+  const ack=await cli(["answer",runId,q.id],"Birch");
+  assert.equal(ack.status,"submitted");
+  const result=await cli(["wait",runId]);
+  assert.equal(result.response,"NATIVE_V0184_PROOF_907D");
+  assert.equal(result.sessionId,q.sessionId);
+  assert.equal(result.turnId,q.turnId);
+  assert.equal(result.turnCount,1);
+  assert.equal(result.questions.length,1);
+  assert.equal(result.questions[0].resolution,"submitted");
+  assert.equal(memory().prompts.length,1);
+  assert.deepEqual((await status(runId)).pending,[]);
+});
+
+test("0.18.4 tagged shape defaults raw multiSelect to false but refuses ambiguous, partial or unknown envelopes", async () => {
+  const make=()=>{
+    const input={questions:[{question:"Which title?",header:"Title",options:[{label:"Cedar",description:"Choose Cedar."},{label:"Birch",description:"Choose Birch."}]}]};
+    return {requestId:"business",sessionId:"sess",turnId:"turn",toolCallId:"tool",toolName:"AskUserQuestion",
+      schema:{toolName:"AskUserQuestion"},input,
+      questions:input.questions.map((q)=>({...q,multiSelect:false,options:q.options.map((o)=>({...o,value:o.label}))}))};
+  };
+  const open=()=>{const c=new InteractionControl({runId:"r",checkpoint:()=>{},emit:()=>{}});c.begin("sess","turn");return c;};
+  const control=open();
+  const p=control.request("question",make(),()=>{});
+  const [q]=control.handle({runId:"r",command:"status",deadline:Date.now()+10000}).pending;
+  assert.equal(control.handle({runId:"r",sessionId:"sess",turnId:"turn",command:"answer",id:q.id,opId:"op",deadline:Date.now()+10000,text:"Birch"}).status,"submitted");
+  assert.deepEqual(await p,{action:"accept",content:{answers:{"Which title?":"Birch"}}});
+  control.close();
+
+  const bad=[
+    (r)=>{r.questions[0].options[1].label="Cedar";r.questions[0].options[1].value="Cedar";r.input.questions[0].options[1].label="Cedar";},
+    (r)=>{r.questions[0].options[1].label="cedar";r.questions[0].options[1].value="cedar";r.input.questions[0].options[1].label="cedar";},
+    (r)=>{r.questions[0].options[1].label=" Other";r.questions[0].options[1].value=" Other";r.input.questions[0].options[1].label=" Other";},
+    (r)=>{r.questions[0].multiSelect=true;r.input.questions[0].multiSelect=true;},
+    (r)=>{r.questions[0].options=[];r.input.questions[0].options=[];},
+    (r)=>{r.questions=[];r.input.questions=[];},
+    (r)=>{r.questions[0].question="__proto__";r.input.questions[0].question="__proto__";},
+    (r)=>{r.questions[0].question="constructor";r.input.questions[0].question="constructor";},
+    (r)=>{r.questions[0].options[1].value=undefined;},
+    (r)=>{r.questions[0].options[1].value="different-value";},
+    (r)=>{r.questions[0].options[1].description="Different meaning";},
+    (r)=>{r.questions[0].header="Different header";},
+    (r)=>{delete r.input;},
+    (r)=>{r.input.answers={"Which title?":"Cedar"};},
+    (r)=>{r.schema={toolName:"DifferentTool"};},
+    (r)=>{r.schema.extra="unknown";},
+    (r)=>{r.schema={interaction:"plan_approval",toolName:"AskUserQuestion"};},
+    (r)=>{r.questions[0].options[0].preview="<p>hidden context</p>";},
+    (r)=>{r.questions[0].options[0].description="password: synthetic";r.input.questions[0].options[0].description="password: synthetic";},
+    (r)=>{r.origin={kind:"subagent",childSessionId:"other"};},
+    (r)=>{r.turnId="different-turn";},
+    (r)=>{delete r.turnId;},
+    (r)=>{delete r.toolCallId;},
+    (r)=>{r.isSecret=true;},
+  ];
+  for (const mutate of bad) {
+    const c=open(),r=make(); mutate(r);
+    assert.deepEqual(await c.request("question",r,()=>{}),{action:"cancel"},String(mutate));
+    assert.deepEqual(c.handle({runId:"r",command:"status",deadline:Date.now()+10000}).pending,[]);
+    c.close();
+  }
+});

@@ -572,3 +572,16 @@ server 在会话启动后才开始连接，模型的初始工具列表里没有�
 范围限制见 §4 和 `docs/unattended.md`。只开放已识别的 Bash 单次审批；未知/不安全输入、子会话、计划审批、MCP 表单保守处理。第二阶段没有实现同会话续轮：已知的 `session/read` 只报告当前轮和后台任务，idle 没有可验证的 durable latest-turn id；`session/send` 无 expected-turn 条件，`session/resume` 不恢复 plan，`session/setMode` 会修改项目默认权限。不能从消息数量或本地 result 猜测线程没前进。因此 `continuation.available: false`，不提供 steer/continue，不调用模型或改变会话配置来探测。
 
 离线验证：`npm test` 用现有 fake agent 测实际 CLI 前后台、重发、两题分次回答、冲突、过期、退出、硬杀、审批隔离、私有元数据、1308 无重发及无人值守回归。补充的 `npm run verify:interaction` 使用 TLC 1.7.4 （可设置 `TLA2TOOLS` 指向已校验 jar），检查有限交互状态机，并用故意破坏模型的变异验证不变量可被检测。原 `verify:lifecycle` 的 worker / turn 不变量仍适用：waiting 是活跃查询投影，持久 worker 仍 running；固定凭据的交互 quota failure 对应旧模型普通 terminal failed，而不是有下一凭据的 quota_failed。补充模型独立覆盖这两点，不削弱旧不变量。
+
+
+### 4.2.1 / CLI 0.18.4 普通提问的实际封包
+
+2026-12-26 的一次真实只读专项测试（独立目录、固定 login、原始提示仅要求虚构 Cedar/Birch 单选）调用了 AskUserQuestion，但旧桥接拒绝为 `unsupported`。模型返回 `QUESTION_UNANSWERED`，非空用户答案尚未在真实模型上验证。记录的原始 tool input 中选项只有 `label` 和 `description`，问题带 `header`、`multiSelect: false`；**这不是原反向 RPC 的数据形状**。交互 wire 默认不记录 payload，因此不能从 tool input 直接推断原 RPC 缺少 value。
+
+随后只读取该次实测所用版本的安装包 CLI 代码 `Contents/Resources/glm/zcode.cjs`，SHA-256 `9241ffb15cec3daeea518936fe6ce9d64fb9963b51b9c6c9f006a3773eeb0f31`，按函数调试名核对了：
+
+- `requestUserInput` 先用 AskUserQuestion 输入 schema 校验 1–4 题，每题 2–4 个独立选项，label/description/header 都是字符串，multiSelect 默认 false；再向 host 发 `interaction/requestUserInput`，含 `input`（原始工具参数）、`questions`（映射后）、`requestId, sessionId, turnId, toolCallId, toolName, prompt`，以及 **`schema: {toolName:"AskUserQuestion"}`**。该 tag 正是旧桥接的未知 schema 分支所拒绝的格式。
+- `mapAskUserQuestion` 按原数组顺序映射问题和选项：question/header/multiSelect 原样，选项 label/description 原样，value 显式等于 label，可选 preview 原样。原始 input 没有 value，但反向 RPC 有；不能自行补造缺失的 wire value。
+- `normalizeAskUserQuestionResponseContent` / `normalizeAskUserQuestionAnswers` 从原 input 的问题文本取 key，在 accept 的 `content.answers` 中取值，并把非空字符串 trim 后放进 `modifiedInput.answers`。随后 `formatAskUserQuestionModelContent` 把这些问答交给模型。因此单选以 **原问题文本为 key、原样 wire value（即 label）为值** 应答，不用索引或自由文本猜测。Plan 和 MCP 各有不同 `schema.interaction`，不走此分支；`origin.kind:subagent` 也不开放。
+
+桥接现按这个 tag 单独验证：必须同主会话当前原轮（tagged 需有 turnId/toolCallId）；映射选项与原 input 的 label/description/header/question 一一精确对应，multiSelect 必须 false（原 input 可省略，由版本 schema 默认 false），value=label，无空字段、重复或归一化歧义、未知附加字段、preview、自动 Other、预填答案、秘密或子会话来源。仍兼容先前已离线验证的无 tag 最小形状。版本匹配 fake replay 使用原反向 RPC 原 id；等待后提交 Birch 取得独立证明标记，同一会话、同一轮，不另发 prompt。真实非空回复仍未验证，不能将离线通过等同于实际模型已收到答案。若真实版本变化，继续按 schema 不匹配保守取消。

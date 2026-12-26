@@ -760,19 +760,25 @@ test("the latest run is the one created last, also when two were created inside 
     writeFileSync(store.path(runId, "result.json"), JSON.stringify({ runId, state: "completed", ok: true, exitCode: 0 }));
   };
   // Inside one second the ids sort at random: here the first one created sorts last.
-  record("20261211-010000-ffffff", "2026-12-11T01:00:00.100Z");
-  record("20261211-010000-000001", "2026-12-11T01:00:00.900Z");
-  record("20261211-005959-ffffff", "2026-12-11T00:59:59.900Z");
+  const now = Math.floor(Date.now() / 1000) * 1000 - 60_000;
+  const runId = (offset, suffix) => {
+    const date = new Date(now + offset).toISOString();
+    return date.slice(0, 10).replaceAll("-", "") + "-" + date.slice(11, 19).replaceAll(":", "") + "-" + suffix;
+  };
+  const newest = runId(900, "000001"), sameSecond = runId(100, "ffffff"), earlier = runId(-100, "ffffff");
+  record(sameSecond, new Date(now + 100).toISOString());
+  record(newest, new Date(now + 900).toISOString());
+  record(earlier, new Date(now - 100).toISOString());
   await main(["list"], io);
   assert.deepEqual(
     json(io).runs.map((run) => run.runId),
-    ["20261211-010000-000001", "20261211-010000-ffffff", "20261211-005959-ffffff"],
+    [newest, sameSecond, earlier],
   );
   // `log` prints plain text, so it is left out; it resolves the run the same way.
   for (const command of ["status", "show", "wait"]) {
     io.output.stdout = "";
     await main([command], io);
-    assert.equal(json(io).runId, "20261211-010000-000001", command);
+    assert.equal(json(io).runId, newest, command);
   }
 });
 

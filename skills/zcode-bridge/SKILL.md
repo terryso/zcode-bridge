@@ -21,7 +21,7 @@ B=<repository>/bin/zcode-bridge    # otherwise
 
 The bridge is `bin/zcode-bridge` in the repository that holds this skill, which lives at `<repository>/skills/zcode-bridge/SKILL.md`. When `bin/zcode-bridge` was symlinked into a directory on the `PATH`, `command -v zcode-bridge` finds it, and the examples below work with `zcode-bridge` in place of `$B`. Otherwise the skill is usually a symlink: `ls -l` on the directory of this skill shows where it points, and the repository is the directory above its `skills/` folder. An agent's shell may not have that directory on its `PATH`, so check before you count on the short name.
 
-Full reference: `<repository>/README.en.md` (English) or `<repository>/README.md` (Chinese). Protocol notes: `<repository>/docs/protocol.md` (Chinese).
+Full reference, each page in English (`X.en.md`) and Chinese (`X.md`): `<repository>/docs/cli.en.md` (commands, options, exit codes, environment variables), `<repository>/docs/workflows.en.md` (procedures and interactive mode), `<repository>/docs/result.en.md` (the result document), `<repository>/docs/unattended.en.md` (defaults, permissions, credentials, MCP trust). Historical protocol notes (Chinese) are in `<repository>/docs/protocol.md`. The two READMEs are a short quick start.
 
 `$B` exists only in the shell where it was set, so set it in the same shell line that uses it. An agent that runs the next command in a new shell otherwise ends up with the bare command name.
 
@@ -39,7 +39,7 @@ Full reference: `<repository>/README.en.md` (English) or `<repository>/README.md
 | Spend only one of the two quotas | add `--credential login` (the account signed in to the desktop app) or `--credential api-key`; by default the run starts on the personal account and falls back to the API key |
 | The task delegates to subagents, or runs a playbook that fans out | `$B start "<task>" --cwd <repo>` → `{"runId" …}`, then `$B wait <runId> --timeout 14400` (4 h). The run lasts until they report back; one arena run took 2 h 14 min |
 
-Write the task the way you would for a capable engineer who cannot ask questions: goal, relevant paths, constraints, how to verify. In the default unattended mode, nobody answers prompts while it runs — permission prompts are answered by `--permission-policy` (default `allow`) or by `--permission-config <file>` (an exact JSON Bash-input allowlist; unmatched requests denied; see README). The options are mutually exclusive, and the config is not an OS sandbox. Questions are auto-continued.
+Write the task the way you would for a capable engineer who cannot ask questions: goal, relevant paths, constraints, how to verify. In the default unattended mode, nobody answers prompts while it runs — permission prompts are answered by `--permission-policy` (default `allow`) or by `--permission-config <file>` (an exact JSON Bash-input allowlist; unmatched requests denied; see `docs/unattended.en.md`). The options are mutually exclusive, and the config is not an OS sandbox. Questions are auto-continued.
 
 ## Opt-in native interaction
 
@@ -49,7 +49,7 @@ An expired/ended/unconfirmed request has no live answer route. Do not retry, sil
 
 ## Read the result
 
-- **Exit code first.** `0` is the only success. `1` task failed · `2` usage · `3` environment (run `$B doctor`) · `4` timeout · `5` stopped · `6` unknown run. On `4`, read `response` before anything else: the main agent may already be done, with only a background job still holding the run open (that case is read from the code, not yet seen in a real run).
+- **Exit code first.** `0` is the only success. `1` task failed · `2` usage · `3` environment (run `$B doctor`) · `4` timeout · `5` stopped · `6` unknown run · `127` the launcher found no Node.js runtime (one line on stderr, nothing on stdout, no JSON). On `4`, read `response` before anything else: the main agent may already be done, with only a background job still holding the run open (that case is read from the code, not yet seen in a real run).
 - Then the JSON: `ok`, `state`, `response` (the agent's final reply), `toolCalls`, `fileChanges`, `sessionId`, `effectiveMode`, `turnCount`, `usage`, `subagentUsage`, `credentialSources`.
 - **Exit code 0 does not mean the job got done.** The turn can succeed while the agent reports it could not do something. Check `warnings`, and check `toolCalls` / `fileChanges` against what the task asked for instead of trusting the wording of `response`. A `warnings` entry that says a tool call was **refused** names a step that did not run.
 - `show <runId>` prints the full transcript with every tool input and output.

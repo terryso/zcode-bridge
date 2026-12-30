@@ -1,6 +1,6 @@
 # 无人值守时的行为
 
-[README](../README.md) 只列了无人值守时的默认值。这一页写每个默认值的依据、实测和没有覆盖到的情形，再写账号与凭据、MCP 授信。验证环境见 README。
+[README](../README.md) 只写了默认会自动批准。这一页写每种默认值的依据、实测和没有覆盖到的情形，再写账号与凭据、MCP 授信。验证环境见 README。
 
 桥接启动的任务没有人坐在前面点"允许"。凡是桌面 app 会弹窗的地方，这里都有一个确定的默认行为。
 
@@ -18,7 +18,17 @@
 
 需要授权时由策略应答。默认的 `allow` 只批准当次，不写入任何"以后都允许"的规则。每次应答都记录在结果的 `permissions[]` 里。传 `--permission-policy deny` 则一律拒绝。拒绝理由会告诉 agent 没有人能批准，请换办法，或者如实汇报做不到。
 
-任务级 `--permission-config <file>` 可替代 `--permission-policy`，仅逐项批准规则中完整匹配的 Bash 请求（比较时忽略请求顶层 description，其余 JSON 键和值完全相同），其余拒绝。文件先校验、复制到本次 request.json，后台不再读取文件。配置与显式策略、Node onPermission 互斥；不允许 yolo，续接要求显式非 yolo 模式。Plan 的非只读 MCP 拒绝仍优先。决定记录为 config，并在 warnings 汇总。它不提供沙盒，不能约束 ZCode 已允许的操作或脚本实际行为。配置会保存在本地运行记录，请勿包含密钥。以上按 mock 协议测试验证。
+若只想批准这项任务需要的指定命令，传 `--permission-config <file>`。它与 `--permission-policy` 互斥，与 Node 库里转发给人的 `onPermission`（见 [development.md](development.md)）也互斥。新会话默认 `guarded`，不支持 `yolo`；续接时必须显式传非 `yolo` 模式。示例配置（用你审核过的完整命令替换）：
+
+```json
+{"version":1,"allow":[{"toolName":"Bash","input":{"command":"/usr/bin/true"}}]}
+```
+
+```bash
+zcode-bridge start "Run the approved check" --cwd ~/code/my-repo --permission-config ./policy.json
+```
+
+它只批准规则中完整匹配的 `Bash` 请求。只匹配 `Bash` 的完整输入，比较时忽略请求的顶层 `description`（规则中不允许写该字段），其余 JSON 键和值必须完全相等，不支持前缀、通配符或正则。未匹配的一律拒绝；空名单拒绝全部权限请求。plan 模式下对非只读 MCP 工具的拒绝仍优先。配置在启动前校验，并复制一份到本次的 `request.json`，后台不再重新读文件。自动决定在 `permissions[]` 中标为 `config`，并汇总到 `warnings`。这只处理 ZCode 发给 host 的授权请求，不是操作系统沙盒，也不能约束已被 ZCode 自动允许的操作或命令及脚本的实际副作用。配置会留在本地运行记录里，不要含密钥。上述行为通过 mock 协议单测验证，未实测真实 ZCode。
 
 所以只把模式改成 `guarded` 拦不住任何操作。确认请求会被自动批准，任务照常进行，区别只是危险命令有了记录。要真正拦住，还要同时传 `--permission-policy deny`。
 
@@ -93,7 +103,17 @@ ZCode 给没指定档位的模型配它最高的档位，GLM-5.4 就是 `max`（
 | `login` | 桌面 app 里登录的个人账号。经桥接发出的请求记在这个账号的套餐额度上，桌面 app 里选 `account:` 模型的会话用的也是这一份 | ZCode 存在 `~/.zcode/v2/credentials.json` 里的登录令牌。文件是加密的，密钥在 macOS 钥匙串里 |
 | `api-key` | 编程套餐的 API 密钥，独立的一份额度 | `~/.zcode/v2/provider_config.json` 里 `bigmodel-api` 这条配置 |
 
-`--credential auto`（默认）先用个人账号的，个人账号用不了再用 API 密钥的。`login` 和 `api-key` 各只许用一份。机器上只有其中一份时，默认就用那一份。两份都没有时，`account:` 模型交给不了会话，`doctor` 的 `provider.accountModels.enabled` 为 `false`。
+`--credential` 决定这两份额度怎么用：
+
+| `--credential` | 行为 |
+|---|---|
+| `auto`（默认） | 先用个人账号的额度。个人账号用不了或者额度用完时，当场换到 API 密钥，并在同一个会话里重发提示词 |
+| `login` | 只用个人账号 |
+| `api-key` | 只用 API 密钥 |
+
+结果里的 `credentialSources` 写明这次用了哪几份，`warnings` 里写换过的原因。可用的凭据都到了上限时任务才失败，退出码 1，`error.message` 是 ZCode 的原话。桥接不排队等额度恢复，到重置时间之前开始的运行直接从另一份起步。想完全不碰钥匙串就带 `--credential api-key`。
+
+机器上只有其中一份时，默认就用那一份。两份都没有时，`account:` 模型交给不了会话，`doctor` 的 `provider.accountModels.enabled` 为 `false`。
 
 ### 个人账号的令牌是怎么来的
 
@@ -171,7 +191,7 @@ macOS 记下的是 `/usr/bin/security` 这个程序，不是 zcode-bridge。点�
 
 - 默认：未授信的 server 不连接，agent 看不到它的工具。结果里 `mcpUntrusted` 和 `warnings` 会写明是哪一个，退出码仍是 0。
 - `--trust-workspace-mcp`：本次运行里把 `<cwd>` 声明的、尚未授信的 server 全部授信。授信由 ZCode 自己记录（`~/.zcode/security/workspace-mcp-trust-v1.json`，按声明的摘要绑定，配置一改就失效），之后桌面 app 和桥接都一直信任，直到被撤销。只对你信得过的仓库用。
-- 想精确操作：`mcp status` 看状态，`mcp trust <name>` 和 `mcp untrust <name>` 增撤单个 server。
+- 想精确操作：`zcode-bridge mcp status --cwd <dir>` 看状态，`zcode-bridge mcp trust <name> --cwd <dir>` 和 `zcode-bridge mcp untrust <name> --cwd <dir>` 增撤单个 server。
 
 ```bash
 zcode-bridge mcp status --cwd ~/code/my-repo                 # 哪些 server、各自是否受信任

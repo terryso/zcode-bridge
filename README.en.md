@@ -11,9 +11,9 @@ zcode-bridge lets an external program (a script, or another agent) start a task 
 You need macOS with the ZCode desktop app installed, and signed in at least once, because the app generates the model configuration file. Verified on macOS arm64 with ZCode desktop 4.2.0 (built-in CLI 0.18.4). Node.js is not required on the system. Without it, the bridge uses the runtime bundled with ZCode.app.
 
 ```bash
-git clone https://github.com/terryso/zcode-bridge.git && cd zcode-bridge
-ln -s "$PWD/bin/zcode-bridge" /usr/local/bin/zcode-bridge   # or any directory on your PATH
-zcode-bridge doctor          # checks the environment, about 1 s, spends no tokens
+git clone https://github.com/terryso/zcode-bridge.git
+cd zcode-bridge
+./bin/zcode-bridge doctor     # checks the environment, about 1 s, spends no tokens
 ```
 
 ## Usage
@@ -21,8 +21,10 @@ zcode-bridge doctor          # checks the environment, about 1 s, spends no toke
 > **The default approves automatically.** A new session defaults to `guarded` mode. The agent edits files and runs commands without stopping for permission. When it asks to confirm a dangerous command (`rm -rf`, a force push, and the like), the bridge approves the command and records it in `warnings` and `permissions[]` of the result. To stop these commands, add `--permission-policy deny`. For a plan only, add `--mode plan`. The five modes are in [docs/unattended.en.md](docs/unattended.en.md).
 
 ```bash
-zcode-bridge run "Analyze the timezone bug in src/utils/date.ts and propose a fix. Do not change files." --cwd ~/code/my-repo --mode plan --permission-policy deny
+./bin/zcode-bridge run "Read README.md and list the prerequisites. Do not change files." --cwd . --mode plan --permission-policy deny
 ```
+
+For the shorter commands below, optionally add the launcher to PATH as described in the [CLI reference](docs/cli.en.md), or keep using `./bin/zcode-bridge`.
 
 `run` blocks until the task ends. Judge the result by two things: the exit code, and in the JSON `ok`, `state`, `response` (the agent's final reply), `toolCalls`, `fileChanges`, and `warnings`. Exit code 0 with `ok: true` only means the task ran to its end. It does not mean the task got done. The exit code is also 0 when the agent says a tool does not exist or it cannot do something. It is also 0 when the policy refused one step. Then read `warnings`, and compare `toolCalls` and `fileChanges` with what the task asked for instead of trusting the wording of `response`. The fields are described in [docs/result.en.md](docs/result.en.md).
 

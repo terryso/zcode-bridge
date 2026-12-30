@@ -2,6 +2,12 @@
 
 This page is the reference of the commands, the options, the task text, the exit codes, and the environment variables. For a first task read the [README](../README.en.md). The steps for background tasks, continuing a session, and interactive mode are in [workflows.en.md](workflows.en.md).
 
+Optional: from the checked-out repository, link the launcher into an existing writable directory on your PATH.
+
+```bash
+ln -s "$PWD/bin/zcode-bridge" /usr/local/bin/zcode-bridge
+```
+
 The examples below use `zcode-bridge` from your `PATH`. Without the symlink, replace it with `bin/zcode-bridge` in the repository. An agent's shell may not have that directory on its `PATH`. Then write the full path in each command, and do not count on a variable set by an earlier command:
 
 ```bash

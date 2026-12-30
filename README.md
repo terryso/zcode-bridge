@@ -11,9 +11,9 @@ zcode-bridge 让外部程序（脚本、其他 agent）在 ZCode（Z.ai 的编�
 要求 macOS，装了 ZCode 桌面版，并且登录过至少一次，因为模型配置文件由它生成。验证环境是 macOS arm64，ZCode 桌面版 4.2.0（内置 CLI 0.18.4）。系统里不需要 Node.js，没有的话桥接用 ZCode.app 自带的运行时。
 
 ```bash
-git clone https://github.com/terryso/zcode-bridge.git && cd zcode-bridge
-ln -s "$PWD/bin/zcode-bridge" /usr/local/bin/zcode-bridge   # 或者 PATH 里的任何目录
-zcode-bridge doctor          # 环境自检，约 1 秒，不消耗 token
+git clone https://github.com/terryso/zcode-bridge.git
+cd zcode-bridge
+./bin/zcode-bridge doctor     # 环境自检，约 1 秒，不消耗 token
 ```
 
 ## 用法
@@ -21,8 +21,10 @@ zcode-bridge doctor          # 环境自检，约 1 秒，不消耗 token
 > **默认会自动批准。** 新会话默认是 `guarded` 模式，agent 直接改文件、执行命令，不停下来等授权。它请求确认的危险命令（`rm -rf`、强推等）由桥接自动批准，并记在结果的 `warnings` 和 `permissions[]` 里。要拦住这些命令，加 `--permission-policy deny`。只想要方案，加 `--mode plan`。五种模式见 [docs/unattended.md](docs/unattended.md)。
 
 ```bash
-zcode-bridge run "分析 src/utils/date.ts 的时区问题，只给修改方案，不要改文件" --cwd ~/code/my-repo --mode plan --permission-policy deny
+./bin/zcode-bridge run "读取 README.md 并列出运行前提，不要修改文件。" --cwd . --mode plan --permission-policy deny
 ```
+
+从这里起的简写命令可先按[命令行参考](docs/cli.md)加入 PATH，或者继续使用 `./bin/zcode-bridge`。
 
 `run` 一直阻塞到任务结束。判断结果看两处：退出码，以及 JSON 里的 `ok`、`state`、`response`（agent 的最终回复）、`toolCalls`、`fileChanges` 和 `warnings`。退出码 0 且 `ok: true` 只说明任务正常跑完，不说明任务做成了。agent 说"工具不存在"或"做不到"时退出码也是 0，某一步被策略拒绝时也是 0。这时看 `warnings`，并拿 `toolCalls` 和 `fileChanges` 对照任务要求，不要只凭 `response` 的措辞下结论。字段的说明见 [docs/result.md](docs/result.md)。
 

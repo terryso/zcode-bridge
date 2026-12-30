@@ -2,6 +2,12 @@
 
 这一页是命令、选项、任务文本、退出码和环境变量的查阅表。第一次用先看 [README](../README.md)。后台任务、续接会话和交互模式的步骤在 [workflows.md](workflows.md)。
 
+可选：在仓库目录中执行下方命令，把启动器链接到 PATH 上已有且可写的目录。
+
+```bash
+ln -s "$PWD/bin/zcode-bridge" /usr/local/bin/zcode-bridge
+```
+
 之后的示例都直接写 `zcode-bridge`。没有建软链接时，把它换成仓库里的 `bin/zcode-bridge`。agent 的 shell 里 `PATH` 可能没有这个目录，这时在每一条命令里写全路径，不要指望上一次设置的变量还在：
 
 ```bash
